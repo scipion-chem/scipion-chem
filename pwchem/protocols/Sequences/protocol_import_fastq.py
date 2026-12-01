@@ -29,211 +29,23 @@ import os
 from pwem.protocols import EMProtocol
 from pyworkflow.protocol.params import BooleanParam, FileParam, StringParam
 from pwchem.objects import FastqFile
-from pwchem.utils.utilsRNA import getFastqStats, runFastqc
+from pwchem.utils.utilsRNA import getFastqStats, getPairedFastqStats, runFastqc
 
 
 class ProtImportFastq(EMProtocol):
-    """
-    Import FASTQ files from RNA sequencing experiments.
+    """Import single-end or paired-end FASTQ files as a FastqFile.
 
-    This protocol imports single-end or paired-end FASTQ files into
-    Scipion and creates a ``FastqFile`` object that can be used as input
-    for downstream RNA-seq protocols.
+    Original files are referenced by absolute path and are not modified. Inputs
+    must contain nonempty four-line FASTQ records, plain or gzip compressed.
+    Paired files must use the same compression and contain synchronized reads
+    in the same order. Common /1, /2 and Illumina CASAVA mate markers are
+    recognized and explicit markers must match the corresponding input.
 
-    Basic sequencing metadata are calculated directly from the input
-    FASTQ file(s), including the number of reads and mean read length.
-    Optionally, FastQC can be executed to generate quality-control reports.
-
-    The original FASTQ files are referenced by the output object and are
-    not copied or modified by the protocol. Paths stored in the output are
-    absolute, so downstream protocols can access them from their working directories.
-
-
-    ---------------------------------------------------------------------
-    Input parameters
-    ---------------------------------------------------------------------
-
-    sampleName : str, optional
-        Name used to identify the sample.
-
-        If no name is provided, it is inferred automatically from the
-        first FASTQ filename. Common FASTQ extensions and read suffixes
-        such as ``_R1``, ``_R2``, ``_1`` and ``_2`` are removed when
-        generating the default sample name. If this removes the entire
-        name, ``sample`` is used as a fallback.
-
-    isPaired : bool
-        Defines whether the sequencing dataset is single-end or paired-end.
-
-        If True, both read 1 and read 2 FASTQ files must be provided.
-
-    inputFastq1 : file
-        FASTQ file containing read 1 for paired-end data or the reads for
-        single-end data.
-
-        Supported extensions are::
-
-            .fastq
-            .fq
-            .fastq.gz
-            .fq.gz
-
-    inputFastq2 : file, optional
-        FASTQ file containing read 2.
-
-        This parameter is required only when ``isPaired`` is enabled.
-
-        Supported extensions are the same as for ``inputFastq1``.
-
-    runFastqc : bool
-        If True, FastQC is executed on the imported FASTQ file(s).
-
-        For single-end data, one FastQC report is generated.
-
-        For paired-end data, independent FastQC reports are generated for
-        read 1 and read 2.
-
-
-    ---------------------------------------------------------------------
-    Output
-    ---------------------------------------------------------------------
-
-    outputFastq : FastqFile
-        Imported FASTQ dataset.
-
-        The output object contains:
-
-        - FASTQ file path(s).
-        - Sample name.
-        - Sequencing type (single-end or paired-end).
-        - FASTQ format information.
-        - Presence of quality scores.
-        - Compression status.
-        - Number of reads.
-        - Mean read length.
-        - FastQC HTML report(s), when requested.
-
-        The output references the original input FASTQ files; the sequence
-        data are not copied or modified during import.
-
-
-    ---------------------------------------------------------------------
-    FASTQ metadata
-    ---------------------------------------------------------------------
-
-    Number of reads
-        The number of sequencing reads is calculated directly from the
-        input FASTQ file.
-
-        For paired-end datasets, read 1 and read 2 must contain the same
-        number of reads. The stored count is the number of read pairs,
-        rather than the sum of reads in both files.
-
-    Read length
-        The mean read length is calculated directly from the FASTQ data.
-
-        For single-end datasets, the mean read length of the input file is
-        stored.
-
-        For paired-end datasets, the mean read lengths of read 1 and read 2
-        are calculated independently and their mean value is stored in the
-        output ``FastqFile``. Each file mean and the final pair mean are
-        rounded to the nearest integer using Python rounding.
-
-    Compression
-        Single-end data are marked as compressed when the input filename
-        ends in ``.gz``.
-
-        Paired-end data are marked as compressed only when both input
-        FASTQ files are compressed. Both mates must use the same compression
-        mode, because downstream STAR alignment uses one reader for both files.
-        Compression is inferred from the extension; the file contents are read
-        during import to detect unreadable or invalid gzip data.
-
-
-    ---------------------------------------------------------------------
-    Workflow
-    ---------------------------------------------------------------------
-
-    The protocol performs the following steps:
-
-    1. Validate input paths, extensions and paired-end file compatibility.
-
-    2. Read each input FASTQ in streaming mode and calculate its number
-       of reads and mean read length. For paired-end data, verify matching
-       counts and calculate the mean of the two rounded read lengths.
-
-    3. Determine the sample name from the user-provided value or infer it
-       from the first FASTQ filename, using ``sample`` if no name remains.
-
-    4. If requested, execute FastQC on the input FASTQ file(s).
-
-    5. Create a ``FastqFile`` containing the input paths, sequencing
-       metadata and available quality-control reports.
-
-
-    ---------------------------------------------------------------------
-    Validation
-    ---------------------------------------------------------------------
-
-    Before execution, the protocol verifies that:
-
-    - A read 1 FASTQ file has been provided.
-    - Input files use a supported FASTQ extension.
-    - Each input is an existing, non-empty regular file.
-    - Read 2 is provided for paired-end datasets.
-    - Read 1 and read 2 are different files, including symbolic and hard links.
-    - Paired-end inputs use the same compression mode.
-
-    During import, paired-end datasets are additionally checked to ensure
-    that read 1 and read 2 contain the same number of reads. FASTQ records
-    are read in streaming mode and must have four lines, with an @ header,
-    a + separator and matching sequence/quality lengths. Empty read sets,
-    truncated records and unreadable compressed data stop execution before
-    an output is published. Wrapped FASTQ records are not supported.
-
-    Matching counts do not establish that read identifiers correspond or
-    that the mates are in the same order; the input pair must already be
-    synchronized. When FastQC is enabled, input filenames must produce
-    distinct report names, even when located in separate directories.
-
-
-    ---------------------------------------------------------------------
-    Requirements
-    ---------------------------------------------------------------------
-
-    FastQC must be available through the RNA-seq environment configured by
-    the Scipion-Chem plugin when ``runFastqc`` is enabled.
-
-
-    ---------------------------------------------------------------------
-    Notes
-    ---------------------------------------------------------------------
-
-    - Both single-end and paired-end FASTQ datasets are supported.
-
-    - Compressed and uncompressed FASTQ files are supported.
-
-    - Supported extensions are ``.fastq``, ``.fq``, ``.fastq.gz`` and
-      ``.fq.gz``.
-
-    - The input FASTQ files are not copied or modified.
-
-    - If no sample name is provided, it is inferred from the first FASTQ
-      filename.
-
-    - Number of reads and mean read length are calculated directly from
-      the FASTQ file(s).
-
-    - Paired-end FASTQ files must contain the same number of reads.
-
-    - For paired-end datasets, the stored read length corresponds to the
-      mean of the R1 and R2 mean read lengths.
-
-    - FastQC is optional and does not modify the imported sequencing data.
-
-    - Generated FastQC HTML reports are stored as attributes of the output
-      ``FastqFile`` object.
+    The stored count is the number of reads for single-end data and read pairs
+    for paired-end data, preserving downstream compatibility. Mean length is
+    the rounded file mean, or the rounded mean of both file means for pairs.
+    FastQC runs by default and can be disabled. Its HTML and ZIP results are
+    retained per input; execution requires the configured RNA-seq environment.
     """
 
     _label = 'import fastq'
@@ -262,7 +74,7 @@ class ProtImportFastq(EMProtocol):
                       allowsNull=False)
 
         form.addParam('runFastqc', BooleanParam,
-                      default=False,
+                      default=True,
                       label='Run FastQC: ',
                       help='Execute FastQC and generate HTML reports.')
 
@@ -281,7 +93,7 @@ class ProtImportFastq(EMProtocol):
             raise RuntimeError('Invalid FASTQ inputs: ' + '; '.join(errors))
 
         files = self._getInputFiles()
-        stats = [getFastqStats(path) for path in files]
+        stats = getPairedFastqStats(*files) if len(files) == 2 else [getFastqStats(files[0])]
         for path, (numReads, _) in zip(files, stats):
             if numReads == 0:
                 raise RuntimeError('FASTQ contains no reads: {}'.format(path))
@@ -371,7 +183,8 @@ class ProtImportFastq(EMProtocol):
             'Quality scores: yes',
             f'Sample name: {fastq.getSampleName()}',
             f'Read 1: {fastq.getFileName()}',
-            f'Number of reads: {fastq.getNumReads()}'
+            (f'Number of read pairs: {fastq.getNumReads()}' if fastq.isPaired()
+             else f'Number of reads: {fastq.getNumReads()}')
         ]
 
         if fastq.getReadLength() > 0:
@@ -380,6 +193,7 @@ class ProtImportFastq(EMProtocol):
             )
 
         if fastq.isPaired():
+            summary.append(f'Total reads: {2 * fastq.getNumReads()}')
             summary.append(f'Read 2: {fastq.getFileName2()}')
             summary.append('Sequencing type: paired-end')
         else:

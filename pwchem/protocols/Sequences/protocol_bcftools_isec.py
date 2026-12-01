@@ -29,6 +29,7 @@ import tempfile
 
 from pwem.protocols import EMProtocol
 from pyworkflow.protocol.params import EnumParam, PointerParam
+from pwchem.objects import VCFFile
 
 from pwchem.utils.utilsRNA import GATKPreparationMixin
 
@@ -89,6 +90,8 @@ class ProtBCFToolsIsec(GATKPreparationMixin, EMProtocol):
                 errors.append('VCF {} must be an existing file.'.format(index))
         if errors:
             return errors
+        if os.path.samefile(inputs[0].getFileName(), inputs[1].getFileName()):
+            errors.append('Select two different VCF files.')
         errors.extend(self._validateMetadata(inputs))
         errors.extend(self._validateContigs(inputs))
         if self.selection.get() not in range(len(self.FILES)):
@@ -148,7 +151,15 @@ class ProtBCFToolsIsec(GATKPreparationMixin, EMProtocol):
     def createOutputStep(self):
         selection = self.selection.get()
         source = self.inputSecond.get() if selection in (0, 3) else self.inputFirst.get()
-        output = source.clone()
+        # A fresh object avoids copying file-specific attributes added by other
+        # protocols, while retaining the metadata of the selected records.
+        output = VCFFile(scientificName=source.getScientificName(),
+                         assembly=source.getAssembly(), database=source.getDatabase(),
+                         release=source.getRelease(), variantType=source.getVariantType())
+        output.setReferenceFasta(source.getReferenceFasta())
+        output.setTumorSample(source.getTumorSample())
+        output.setNormalSample(source.getNormalSample())
+        output.setFilteringApplied(source.getFilteringApplied())
         output.setFileName(self._getExtraPath('partitions', self.FILES[selection]))
         output.setIndexFile('')
         output.setIsCompressed(False)
@@ -158,4 +169,39 @@ class ProtBCFToolsIsec(GATKPreparationMixin, EMProtocol):
             self._defineSourceRelation(obj, output)
 
     def _summary(self):
-        return [self.PARTITIONS[self.selection.get()]] if hasattr(self, 'outputVCF') else ['Not finished.']
+        if not hasattr(self, 'outputVCF'):
+            return ['Not finished.']
+        inputs = [self.inputFirst.get(), self.inputSecond.get()]
+        result = ['First VCF: {}'.format(inputs[0].getFileName()),
+                  'Second VCF: {}'.format(inputs[1].getFileName()),
+                  'Species: {}; assembly: {}'.format(inputs[0].getScientificName() or 'unknown',
+                                                       inputs[0].getAssembly() or 'unknown'),
+                  'Selected partition: {}'.format(self.PARTITIONS[self.selection.get()])]
+        for filename, label in [('0000.vcf', 'Exclusive first'), ('0001.vcf', 'Exclusive second'),
+                                ('0002.vcf', 'Shared records from first'), ('0003.vcf', 'Shared records from second')]:
+            path = self._getExtraPath('partitions', filename)
+            if os.path.isfile(path):
+                with open(path) as handle:
+                    count = sum(1 for line in handle if not line.startswith('#'))
+                result.append('{}: {} records'.format(label, count))
+        result.extend(self._warnings())
+        return result
+
+    def _warnings(self):
+        inputs = [self.inputFirst.get(), self.inputSecond.get()]
+        warnings = []
+        if any(not obj.getScientificName() or not obj.getAssembly() for obj in inputs):
+            warnings.append('Species or assembly metadata missing; reference identity is not established.')
+        try:
+            if any(not self.readVCFContigs(obj.getFileName()) for obj in inputs):
+                warnings.append('Contig declarations missing; contig compatibility is not established.')
+        except (OSError, ValueError, RuntimeError, EOFError):
+            pass
+        return warnings
+
+    def _methods(self):
+        if not hasattr(self, 'outputVCF'):
+            return []
+        return ['Both input VCFs were sorted into temporary BGZF files and indexed with CSI. '
+                'bcftools isec --collapse none produced four partitions; {} was selected. '
+                'No normalization or biological filtering was applied.'.format(self.FILES[self.selection.get()])]

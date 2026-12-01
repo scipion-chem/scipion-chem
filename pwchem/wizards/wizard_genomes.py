@@ -576,6 +576,16 @@ class ImportSequenceFilesWizard(VariableWizard):
             'width': 80
         },
         {
+            'name': 'assemblyAccession',
+            'label': 'Assembly accession',
+            'width': 140
+        },
+        {
+            'name': 'annotationRelease',
+            'label': 'Annotation release',
+            'width': 100
+        },
+        {
             'name': 'fastaFile',
             'label': 'FASTA',
             'width': 200,
@@ -583,7 +593,7 @@ class ImportSequenceFilesWizard(VariableWizard):
             'fileTypes': [
                 (
                     'FASTA files',
-                    '*.fa *.fasta *.fna'
+                    '*.fa *.fasta *.fna *.fa.gz *.fasta.gz *.fna.gz'
                 ),
                 ALL_FILES
 
@@ -597,7 +607,7 @@ class ImportSequenceFilesWizard(VariableWizard):
             'fileTypes': [
                 (
                     'GTF files',
-                    '*.gtf'
+                    '*.gtf *.gtf.gz'
                 ),
                 ALL_FILES
             ]
@@ -615,6 +625,9 @@ class ImportSequenceFilesWizard(VariableWizard):
             'label': 'Assembly',
             'width': 100
         },
+        {'name': 'database', 'label': 'Database', 'width': 120},
+        {'name': 'release', 'label': 'Database release', 'width': 100},
+        {'name': 'resourceType', 'label': 'Resource type (user supplied)', 'width': 160},
         {
             'name': 'vcfFile',
             'label': 'VCF',

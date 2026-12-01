@@ -25,11 +25,14 @@
 # **************************************************************************
 
 import gzip
+import hashlib
 import json
 import os
 import re
 import shutil
 import shlex
+import tempfile
+import time
 import urllib.error
 import urllib.request
 import zipfile
@@ -872,6 +875,7 @@ class ProtDownloadGenomes(GenomicResourceMixin, EMProtocol):
         for genomeInfo in genomes:
             try:
                 releaseValue = genomeInfo['release']
+                genomeInfo['releaseRequested'] = releaseValue
 
                 if releaseValue.lower() == 'latest':
                     if latestRelease is None:
@@ -889,12 +893,13 @@ class ProtDownloadGenomes(GenomicResourceMixin, EMProtocol):
         if assembly.lower() != 'latest':
             return assembly
 
-        defaultAssembly = genomeInfo.get('defaultAssembly')
-
-        if defaultAssembly:
-            return defaultAssembly
-
-        return self._getLatestEnsemblAssembly(genomeInfo['ensemblName'])
+        name, _, division = self._findEnsemblFile(
+            genomeInfo['release'], genomeInfo['ensemblName'], 'fasta', '.dna.toplevel.fa.gz')
+        prefix = genomeInfo['ensemblName'] + '.'
+        if not name.lower().startswith(prefix.lower()):
+            raise RuntimeError('Cannot identify the assembly in Ensembl filename {}.'.format(name))
+        genomeInfo['ensemblDivision'] = division or 'main'
+        return name[len(prefix):-len('.dna.toplevel.fa.gz')]
 
     def _getLatestEnsemblAssembly(self, species):
         url = self.ENSEMBL_REST_ASSEMBLY_URL.format(species)
@@ -923,7 +928,7 @@ class ProtDownloadGenomes(GenomicResourceMixin, EMProtocol):
         else:
             divisions = (preferredDivision,)
         locations.extend(
-            (division, 'https://ftp.ebi.ac.uk/ensemblgenomes/pub/{}/current/{}'.format(division, subfolder))
+            (division, 'https://ftp.ebi.ac.uk/ensemblgenomes/pub/release-{}/{}/{}'.format(release, division, subfolder))
             for division in divisions
         )
         return locations
@@ -937,9 +942,8 @@ class ProtDownloadGenomes(GenomicResourceMixin, EMProtocol):
             preferredDivision=None, filenamePrefix=None):
         """Find an Ensembl file, falling back to Ensembl Genomes divisions.
 
-        Main Ensembl uses release-N directories. Ensembl Genomes has its own
-        release numbering, so the fallback deliberately uses the ``current``
-        tree instead of reusing the main Ensembl release number.
+        Main Ensembl and Ensembl Genomes have independent release series.
+        A numeric release is used literally in the selected collection.
         """
         locations = self._getEnsemblLocations(release, species, folder, preferredDivision)
 
@@ -963,15 +967,21 @@ class ProtDownloadGenomes(GenomicResourceMixin, EMProtocol):
                 and (filenamePrefix is None or filename.startswith(filenamePrefix))
             )
 
+            if folder == 'gtf' and filenamePrefix:
+                # Exclude ab initio and other alternate annotation sets.
+                candidates = [filename for filename in candidates
+                              if re.fullmatch(r'\d+\.gtf\.gz', filename[len(filenamePrefix):])]
+                if division is None:
+                    candidates = [filename for filename in candidates
+                                  if filename == '{}{}.gtf.gz'.format(filenamePrefix, release)]
+
             if not candidates:
                 errors.append("{}: no file ending with '{}'".format(url, suffix))
                 continue
 
             if len(candidates) > 1:
-                self.info(
-                    "Multiple Ensembl files found for '{}'. Using '{}'."
-                    .format(suffix, candidates[0])
-                )
+                raise RuntimeError('Ambiguous Ensembl files for {} at {}: {}'.format(
+                    species, url, ', '.join(candidates)))
 
             return candidates[0], url, division
 
@@ -997,10 +1007,9 @@ class ProtDownloadGenomes(GenomicResourceMixin, EMProtocol):
         fastaUrl = fastaDir + fastaName
 
         genomeInfo['ensemblDivision'] = division or 'main'
-        if division is not None:
-            # The Ensembl Genomes release series differs from main Ensembl.
-            # ``current`` accurately describes the tree used for this download.
-            genomeInfo['release'] = 'current'
+        if division is not None and genomeInfo.get('releaseRequested', '').lower() == 'latest':
+            raise RuntimeError('Latest Ensembl Genomes release cannot be inferred from the main Ensembl release; '
+                               'specify the Ensembl Genomes release number.')
 
         gtfUrl = None
         if self.downloadAnnotation.get():
@@ -1014,7 +1023,10 @@ class ProtDownloadGenomes(GenomicResourceMixin, EMProtocol):
             )
             gtfName = self._validateEnsemblUrlComponent(gtfName, 'GTF filename')
             gtfUrl = gtfDir + gtfName
+            genomeInfo['annotationRelease'] = gtfName[len(fastaName[:-len('dna.toplevel.fa.gz')]):].split('.')[0]
 
+        genomeInfo['fastaUrl'] = fastaUrl
+        genomeInfo['gtfUrl'] = gtfUrl
         return fastaUrl, gtfUrl
 
     # =====================================================================
@@ -1059,10 +1071,13 @@ class ProtDownloadGenomes(GenomicResourceMixin, EMProtocol):
             try:
                 Plugin.runCondaCommand(self, arguments, RNASEQ_DIC, 'datasets')
             except Exception as error:
-                self.warning('NCBI {} lookup failed for {}: {}'.format(source, taxon, error))
-                continue
+                raise RuntimeError('NCBI {} lookup failed for {}: {}'.format(source, taxon, error)) from error
 
             reports = self.readJsonLines(outputFile)
+            reports = [report for report in reports
+                       if re.fullmatch(r'GC[AF]_\d+\.\d+', report.get('accession') or report.get('currentAccession') or '')
+                       and str(report.get('assemblyInfo', {}).get('assemblyStatus', 'current')).lower()
+                       not in ('suppressed', 'retired', 'previous', 'replaced')]
 
             if reports:
                 allReports = reports
@@ -1080,7 +1095,8 @@ class ProtDownloadGenomes(GenomicResourceMixin, EMProtocol):
                     assemblyInfo.get('releaseDate') or assemblyInfo.get('submissionDate') or ''
             )
 
-        latestReport = max(allReports, key=getReleaseDate)
+        latestReport = max(allReports, key=lambda report: (getReleaseDate(report),
+                           report.get('accession') or report.get('currentAccession') or ''))
 
         accession = latestReport.get('accession') or latestReport.get('currentAccession')
 
@@ -1151,9 +1167,13 @@ class ProtDownloadGenomes(GenomicResourceMixin, EMProtocol):
                     self._downloadAndUncompress(
                         url=gtfUrl,
                         compressedFile=gtfGz,
-                        outputFile=gtfFile
+                        outputFile=gtfFile,
+                        validator=self._hasGtfRecords
                     )
                     genomeInfo['gtfFile'] = gtfFile
+
+                genomeInfo.update(self._validateGenomeFiles(fastaFile, genomeInfo['gtfFile']))
+                genomeInfo['annotationStatus'] = 'validated' if genomeInfo['gtfFile'] else 'not requested'
 
             except Exception as error:
                 self._skipGenome(genomeInfo, error)
@@ -1170,9 +1190,6 @@ class ProtDownloadGenomes(GenomicResourceMixin, EMProtocol):
                 or genomeInfo.get('annotationUnavailable', False))
 
     def _prepareNcbiDownloadPaths(self, outputDir, extractDir, zipFile):
-        if self.overwrite.get() and os.path.exists(outputDir):
-            shutil.rmtree(outputDir)
-
         os.makedirs(outputDir, exist_ok=True)
 
         if os.path.exists(extractDir):
@@ -1194,6 +1211,11 @@ class ProtDownloadGenomes(GenomicResourceMixin, EMProtocol):
         """Extract an NCBI dataset package."""
         try:
             with zipfile.ZipFile(zipFile, 'r') as archive:
+                root = os.path.realpath(extractDir)
+                for entry in archive.infolist():
+                    destination = os.path.realpath(os.path.join(root, entry.filename))
+                    if os.path.commonpath((root, destination)) != root or (entry.external_attr >> 16) & 0o170000 == 0o120000:
+                        raise RuntimeError('Unsafe NCBI package entry: {}'.format(entry.filename))
                 archive.extractall(extractDir)
         except zipfile.BadZipFile as error:
             raise RuntimeError('Invalid NCBI data package: {}'.format(error))
@@ -1215,6 +1237,35 @@ class ProtDownloadGenomes(GenomicResourceMixin, EMProtocol):
                 self.safeName(queryName)
             )
         )
+
+        parent = os.path.dirname(outputDir)
+        os.makedirs(parent, exist_ok=True)
+        workDir = tempfile.mkdtemp(prefix='.ncbi-stage-', dir=parent)
+        backup = None
+        try:
+            self._downloadNcbiGenomeStaged(genomeInfo, workDir)
+            if os.path.exists(outputDir):
+                backup = tempfile.mkdtemp(prefix='.ncbi-backup-', dir=parent)
+                os.rmdir(backup)
+                os.replace(outputDir, backup)
+            try:
+                os.replace(workDir, outputDir)
+                workDir = None
+            except OSError:
+                if backup:
+                    os.replace(backup, outputDir)
+                    backup = None
+                raise
+            for key in ('fastaFile', 'gtfFile'):
+                if genomeInfo.get(key):
+                    genomeInfo[key] = os.path.join(outputDir, os.path.basename(genomeInfo[key]))
+        finally:
+            if workDir:
+                shutil.rmtree(workDir, ignore_errors=True)
+            if backup:
+                shutil.rmtree(backup, ignore_errors=True)
+
+    def _downloadNcbiGenomeStaged(self, genomeInfo, outputDir):
 
         zipFile = os.path.join(outputDir, 'ncbi_dataset.zip')
 
@@ -1257,10 +1308,14 @@ class ProtDownloadGenomes(GenomicResourceMixin, EMProtocol):
             ))
 
         assemblyInfo = report.get('assemblyInfo', {})
+        status = str(assemblyInfo.get('assemblyStatus', '')).lower()
+        if status in ('suppressed', 'retired'):
+            raise RuntimeError('NCBI assembly {} is {}.'.format(accession, status))
 
         assemblyName = assemblyInfo.get('assemblyName') or accession
 
         organismInfo = report.get('organism', {})
+        genomeInfo['taxonomyId'] = self.validateNcbiOrganism(genomeInfo['scientificName'], organismInfo)
 
         scientificName = organismInfo.get('organismName') or genomeInfo['scientificName']
 
@@ -1288,7 +1343,11 @@ class ProtDownloadGenomes(GenomicResourceMixin, EMProtocol):
                     .format(scientificName, accession)
                 )
 
-        genomeInfo['scientificName'] = scientificName
+        genomeInfo.update(self._validateGenomeFiles(fastaFile, gtfFile))
+        genomeInfo['annotationStatus'] = ('validated' if gtfFile else
+                                          'unavailable' if self.downloadAnnotation.get() else 'not requested')
+
+        genomeInfo['providerScientificName'] = scientificName
         genomeInfo['accession'] = accession
         genomeInfo['assembly'] = assemblyName
 
@@ -1324,6 +1383,70 @@ class ProtDownloadGenomes(GenomicResourceMixin, EMProtocol):
         finally:
             if os.path.exists(partialFile):
                 os.remove(partialFile)
+
+    @staticmethod
+    def _validateGenomeFiles(fastaFile, gtfFile=None):
+        """Stream reference validation and compute SHA-256 without loading sequences."""
+        lengths, name, length = {}, None, 0
+        fastaDigest = hashlib.sha256()
+        with open(fastaFile, 'rb') as handle:
+            for line in handle:
+                fastaDigest.update(line)
+                if line.startswith(b'>'):
+                    if name is not None:
+                        if not length:
+                            raise RuntimeError('Empty FASTA sequence: {}'.format(name))
+                        lengths[name] = length
+                    fields = line[1:].split()
+                    if not fields:
+                        raise RuntimeError('Empty FASTA identifier.')
+                    name = fields[0].decode('utf-8')
+                    if name in lengths:
+                        raise RuntimeError('Duplicate FASTA identifier: {}'.format(name))
+                    length = 0
+                elif line.strip():
+                    sequence = b''.join(line.split()).upper()
+                    if name is None or any(base not in b'ACGTRYSWKMBDHVN' for base in sequence):
+                        raise RuntimeError('Invalid FASTA sequence data in {}.'.format(fastaFile))
+                    length += len(sequence)
+        if name is None or not length:
+            raise RuntimeError('FASTA contains no complete sequences: {}'.format(fastaFile))
+        lengths[name] = length
+        result = {'sequenceCount': len(lengths), 'genomeLength': sum(lengths.values()),
+                  'fastaChecksum': 'sha256:' + fastaDigest.hexdigest(),
+                  'validationStatus': 'FASTA validated; annotation not checked'}
+        if gtfFile:
+            digest = hashlib.sha256()
+            shared, extra, records = set(), set(), 0
+            with open(gtfFile, 'rb') as handle:
+                for number, line in enumerate(handle, 1):
+                    digest.update(line)
+                    if not line.strip() or line.startswith(b'#'):
+                        continue
+                    fields = line.decode('utf-8').rstrip('\r\n').split('\t')
+                    if len(fields) != 9:
+                        raise RuntimeError('Invalid GTF columns at line {}.'.format(number))
+                    if fields[6] not in ('+', '-', '.', '?') or fields[7] not in ('.', '0', '1', '2'):
+                        raise RuntimeError('Invalid GTF strand or frame at line {}.'.format(number))
+                    try:
+                        start, end = int(fields[3]), int(fields[4])
+                    except ValueError as error:
+                        raise RuntimeError('Invalid GTF coordinates at line {}.'.format(number)) from error
+                    if start < 1 or end < start:
+                        raise RuntimeError('Invalid GTF coordinates at line {}.'.format(number))
+                    if fields[0] in lengths:
+                        if end > lengths[fields[0]]:
+                            raise RuntimeError('GTF line {} exceeds FASTA sequence {}.'.format(number, fields[0]))
+                        shared.add(fields[0])
+                    else:
+                        extra.add(fields[0])
+                    records += 1
+            if not records or not shared:
+                raise RuntimeError('GTF has no records on FASTA sequences.')
+            result.update(gtfChecksum='sha256:' + digest.hexdigest(),
+                          validationStatus='WARNING: GTF contains {} unmatched sequence identifiers'.format(len(extra))
+                          if extra else 'FASTA and GTF validated')
+        return result
 
     @classmethod
     def _readNcbiAssemblyReport(cls, reportFile):
@@ -1404,8 +1527,15 @@ class ProtDownloadGenomes(GenomicResourceMixin, EMProtocol):
         return value
 
 
-    def _downloadAndUncompress(self, url, compressedFile, outputFile):
-        if not self.overwrite.get() and self.isNonemptyFile(outputFile):
+    @staticmethod
+    def _hasGtfRecords(path):
+        with open(path) as handle:
+            return any(line.strip() and not line.startswith('#') and len(line.rstrip('\r\n').split('\t')) == 9
+                       for line in handle)
+
+    def _downloadAndUncompress(self, url, compressedFile, outputFile, validator=None):
+        if (not self.overwrite.get() and self.isNonemptyFile(outputFile)
+                and (validator is None or validator(outputFile))):
             return
 
         partialFile = outputFile + PARTIAL_FILE_SUFFIX
@@ -1417,6 +1547,8 @@ class ProtDownloadGenomes(GenomicResourceMixin, EMProtocol):
                 shutil.copyfileobj(inputFile, output)
             if not self.isNonemptyFile(partialFile):
                 raise RuntimeError('Downloaded file is empty: {}'.format(url))
+            if validator is not None and not validator(partialFile):
+                raise RuntimeError('Downloaded annotation contains no valid GTF records: {}'.format(url))
             os.replace(partialFile, outputFile)
         except (OSError, EOFError) as error:
             raise RuntimeError('Could not download or decompress {}: {}'.format(url, error)) from error
@@ -1501,6 +1633,16 @@ class ProtDownloadGenomes(GenomicResourceMixin, EMProtocol):
             genome.setSource(genomeInfo['source'])
 
             genome.setRelease(genomeInfo['release'])
+
+            for key, setter in (('ensemblDivision', 'setCollection'), ('accession', 'setAssemblyAccession'),
+                                ('annotationRelease', 'setAnnotationRelease'), ('taxonomyId', 'setTaxonomyId'),
+                                ('fastaUrl', 'setFastaUrl'), ('gtfUrl', 'setGtfUrl'),
+                                ('fastaChecksum', 'setFastaChecksum'), ('gtfChecksum', 'setGtfChecksum'),
+                                ('downloadDate', 'setDownloadDate'), ('sequenceCount', 'setSequenceCount'),
+                                ('genomeLength', 'setGenomeLength'), ('annotationStatus', 'setAnnotationStatus'),
+                                ('validationStatus', 'setValidationStatus')):
+                if genomeInfo.get(key) is not None:
+                    getattr(genome, setter)(genomeInfo[key])
 
             genome.setFastaFile(genomeInfo['fastaFile'])
 
@@ -1663,6 +1805,23 @@ class ProtDownloadGenomes(GenomicResourceMixin, EMProtocol):
             genomesInfo = []
 
         skipped = [genomeInfo for genomeInfo in genomesInfo if genomeInfo.get('skipReason')]
+        if genomesInfo:
+            summary.insert(0, 'Source: {}; requested: {}; skipped: {}'.format(
+                'Ensembl' if self.source.get() == self.SOURCE_ENSEMBL else 'NCBI',
+                len(genomesInfo), len(skipped)))
+            for genomeInfo in genomesInfo:
+                if genomeInfo.get('skipReason'):
+                    continue
+                summary.append('{}: collection {}; accession {}; annotation release {}; '
+                               'size {}; sequences {}; annotation {}; compatibility {}'.format(
+                                   genomeInfo.get('scientificName', 'unknown'),
+                                   genomeInfo.get('ensemblDivision') or 'not available',
+                                   genomeInfo.get('accession') or 'not available',
+                                   genomeInfo.get('annotationRelease') or 'not available',
+                                   genomeInfo.get('genomeLength', 'not checked'),
+                                   genomeInfo.get('sequenceCount', 'not checked'),
+                                   genomeInfo.get('annotationStatus', 'not checked'),
+                                   genomeInfo.get('validationStatus', 'not checked')))
         if skipped:
             summary.append('Skipped species: {}'.format(len(skipped)))
             for genomeInfo in skipped:

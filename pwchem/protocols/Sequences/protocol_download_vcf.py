@@ -52,527 +52,19 @@ from pwchem.utils.utilsSpecies import GenomicResourceMixin, COMMON_SPECIES, getP
 
 
 class ProtDownloadVCF(GenomicResourceMixin, EMProtocol):
-    """
-    Download known-variant VCF files from Ensembl or NCBI/EVA.
-
-    This protocol downloads one or more reference VCF files containing
-    known genomic variants and creates a ``SetOfVCFFiles`` that can be
-    used as input for downstream variant-processing protocols.
-
-    Two reference sources can be selected:
-
-    - Ensembl
-    - NCBI
-
-    When NCBI is selected, the protocol uses NCBI dbSNP when a suitable
-    VCF is available. For species or assemblies not available through
-    dbSNP, the European Variation Archive (EVA) is used as an alternative
-    source.
-
-    Species can be selected from a predefined list of commonly used
-    organisms or entered manually using their scientific names. Multiple
-    species can be processed in a single protocol execution.
-
-    The protocol always produces a ``SetOfVCFFiles``, even when only one
-    VCF file is successfully downloaded.
-
-
-    ---------------------------------------------------------------------
-    VCF sources
-    ---------------------------------------------------------------------
-
-    Ensembl
-        Known-variant VCF files are downloaded from Ensembl Variation.
-
-        The protocol first searches the main Ensembl release corresponding
-        to the requested species and release.
-
-        If no suitable VCF is available in the main Ensembl collection,
-        the protocol automatically searches the Ensembl Genomes divisions:
-
-        - plants
-        - metazoa
-        - fungi
-        - protists
-        - bacteria
-
-        Ensembl Genomes uses its ``current`` release tree because its
-        release numbering does not necessarily correspond to the release
-        numbering of the main Ensembl site.
-
-        When several VCF files are available, files containing consequence,
-        phenotype or somatic-specific data are excluded when possible in
-        order to select a general known-variation VCF. A clearly named combined
-        VCF is preferred. Ambiguous collections are rejected instead of silently
-        downloading the first chromosome or an arbitrary dataset.
-
-        If a remote ``.tbi`` or ``.csi`` index is available, it is downloaded.
-        Otherwise a local ``.csi`` index is generated.
-
-    NCBI
-        NCBI dbSNP is used as the primary source when a VCF is available
-        for the selected assembly.
-
-        Current NCBI dbSNP VCF releases are primarily available for human
-        reference assemblies. Consequently, the protocol automatically
-        uses the European Variation Archive (EVA) when an appropriate
-        dbSNP VCF is not available.
-
-        For non-human species requested with ``Latest``, the protocol
-        directly searches EVA and selects the newest assembly for which
-        EVA actually provides a current-ID VCF.
-
-        When an explicit NCBI assembly accession is provided, the protocol
-        first resolves its assembly metadata through NCBI. If dbSNP does
-        not provide a VCF for that accession, EVA is searched for a
-        compatible assembly.
-
-    European Variation Archive (EVA)
-        EVA is used as a fallback source for NCBI selections when dbSNP
-        does not provide an appropriate VCF.
-
-        The protocol downloads the ``*_current_ids.vcf.gz`` file associated
-        with the selected species and assembly from the configured EVA
-        release.
-
-        If a remote index is available, it is downloaded. Otherwise
-        a local ``.csi`` index is generated.
-
-        For ``Latest`` non-human requests, the protocol inspects the
-        assemblies actually available in EVA. Assembly accessions embedded
-        in the VCF filenames are used to query their NCBI release dates,
-        and the most recently released assembly is selected.
-
-        If release dates cannot be resolved, the highest versioned assembly
-        accession is used as a deterministic fallback.
-
-
-    ---------------------------------------------------------------------
-    Species selection
-    ---------------------------------------------------------------------
-
-    Species can be selected using one of two modes:
-
-    Common species
-        Select one or more species from the predefined common species
-        list using the corresponding wizard.
-
-        The selected values correspond to scientific species names.
-        Provider-specific identifiers and default assemblies are resolved
-        internally when required.
-
-    Custom species
-        Enter one or more species manually using their scientific names.
-
-        Multiple species can be separated by semicolons or commas.
-
-        Examples::
-
-            Bos taurus
-
-            Bos taurus;Oryza sativa
-
-        Duplicate species entries are handled by the common species parsing
-        utilities used by the genomic protocols.
-
-
-    ---------------------------------------------------------------------
-    Ensembl assembly selection
-    ---------------------------------------------------------------------
-
-    For Ensembl, the ``assemblies`` parameter determines the genome
-    assembly associated with each VCF.
-
-    ``Latest``
-        Automatically resolves the assembly independently for each selected
-        species.
-
-        For species included in the common species configuration, the
-        predefined reference assembly is used when available.
-
-        Otherwise, the current assembly is obtained through the Ensembl
-        REST API.
-
-    Explicit assembly
-        An assembly can be specified manually, for example::
-
-            GRCh38
-
-        A single assembly value is applied to every selected species.
-
-        Alternatively, one assembly can be provided per species::
-
-            GRCh38;GRCm39
-
-
-    ---------------------------------------------------------------------
-    Ensembl release selection
-    ---------------------------------------------------------------------
-
-    The ``releases`` parameter determines the Ensembl release used to
-    locate the variation VCF.
-
-    ``Latest``
-        The most recent available Ensembl release is obtained through the
-        Ensembl REST API.
-
-    Explicit release
-        A positive integer can be provided, for example::
-
-            116
-
-        A single release value is applied to every selected species.
-
-        Alternatively, one release can be provided per species::
-
-            116;116
-
-    If the VCF is obtained from Ensembl Genomes rather than the main
-    Ensembl collection, the stored release is ``current``.
-
-
-    ---------------------------------------------------------------------
-    NCBI assembly selection
-    ---------------------------------------------------------------------
-
-    For NCBI, the ``ncbiAssemblies`` parameter determines the requested
-    reference assembly.
-
-    ``Latest``
-        Assembly resolution depends on the selected species.
-
-        For Homo sapiens, the protocol resolves the current NCBI assembly,
-        preferring RefSeq and using GenBank as a fallback when necessary.
-        The corresponding dbSNP VCF is used when available.
-
-        For non-human species, the protocol searches EVA directly and
-        selects the newest assembly for which the configured EVA release
-        provides a current-ID VCF.
-
-    Explicit accession
-        A versioned NCBI Assembly accession can be provided manually.
-
-        Supported formats are::
-
-            GCF_<accession>.<version>
-            GCA_<accession>.<version>
-
-        For example::
-
-            GCF_000001405.40
-
-        The assembly name is resolved using NCBI Datasets.
-
-        If dbSNP does not provide a VCF corresponding to the requested
-        accession, the protocol attempts to identify a compatible assembly
-        in EVA.
-
-        EVA matching first considers exact versioned accessions, then assembly
-        names as directory aliases. The accession embedded in the VCF filename
-        must match the request. A paired GenBank/RefSeq accession is accepted
-        only when NCBI explicitly reports that their assemblies are identical.
-        Sharing the numeric accession or using another version is insufficient.
-
-        A single accession can be applied to every selected species or one
-        accession can be provided per species.
-
-
-    ---------------------------------------------------------------------
-    Downloaded files
-    ---------------------------------------------------------------------
-
-    VCF
-        Downloaded variant files are stored as compressed VCF files::
-
-            variants.vcf.gz
-
-        Each successfully downloaded VCF is represented by a ``VCFFile``
-        object.
-
-    Index
-        When the remote source provides an index, it is downloaded together
-        with the VCF.
-
-        Ensembl and NCBI dbSNP may provide::
-
-            .tbi
-
-        EVA may provide::
-
-            .csi
-
-        The index path is stored in the corresponding ``VCFFile`` object.
-        Index signatures are checked before reuse. Empty, unrecognized or older
-        local indexes are discarded; these checks do not validate every index
-        entry against the variant records.
-
-        When no remote index is available, bcftools generates a local
-        ``.csi`` index (the VCF must be BGZF-compressed and sorted).
-
-
-    ---------------------------------------------------------------------
-    Existing files and overwrite behaviour
-    ---------------------------------------------------------------------
-
-    By default, non-empty downloaded files are reused when possible. Compressed
-    VCF headers and mandatory record fields are checked before indexing,
-    including column counts, positions and REF/ALT allele syntax. This does
-    not check alleles against the reference genome or validate INFO/FORMAT
-    annotations. Malformed records are excluded from a repaired copy; the
-    original and a report of excluded records are preserved alongside it.
-    Broken headers/compression and files with no valid records are rejected. For
-    Ensembl, an assembly declaration found in the header must match the
-    requested assembly. If no recognized assembly declaration is present,
-    the protocol warns that reference compatibility could not be verified.
-
-    Downloads are written to temporary files and moved to their final paths
-    only after completion. The received size is checked when Content-Length
-    is supplied by the server. Files are not checked against provider checksums.
-
-    If ``overwrite`` is enabled, complete destination files are replaced only
-    after a new transfer succeeds. VCF replacement invalidates local indexes,
-    which are downloaded again or generated for the new file.
-
-    This avoids unnecessary downloads while allowing users to explicitly
-    refresh previously retrieved VCF files.
-
-
-    ---------------------------------------------------------------------
-    Input parameters
-    ---------------------------------------------------------------------
-
-    source : Enum
-        Source requested for known-variant VCF retrieval.
-
-        Available values:
-
-        - Ensembl
-        - NCBI
-
-        Selecting NCBI may result in an EVA download when dbSNP does not
-        provide an appropriate VCF.
-
-    speciesSelection : Enum
-        Method used to select species.
-
-        Available values:
-
-        - Common species
-        - Custom species
-
-    commonSpecies : str
-        One or more scientific species names selected from the common
-        species list using the wizard.
-
-        Only available when ``speciesSelection`` is set to
-        ``Common species``.
-
-    customSpecies : str
-        One or more manually specified scientific species names.
-
-        Multiple species can be separated by semicolons or commas.
-
-        Examples::
-
-            Bos taurus
-
-            Bos taurus;Oryza sativa
-
-        Only available when ``speciesSelection`` is set to
-        ``Custom species``.
-
-    assemblies : str
-        Ensembl assembly selection.
-
-        Use ``Latest`` for automatic resolution or provide explicit
-        assembly names.
-
-        A single value is propagated to all selected species. Multiple
-        values can be provided when one assembly is required per species.
-
-        Only available when the selected source is Ensembl.
-
-    releases : str
-        Ensembl release selection.
-
-        Use ``Latest`` for automatic resolution or provide positive
-        integer release numbers.
-
-        A single value is propagated to all selected species. Multiple
-        values can be provided when one release is required per species.
-
-        Only available when the selected source is Ensembl.
-
-    ncbiAssemblies : str
-        NCBI assembly selection.
-
-        Use ``Latest`` for automatic source-specific resolution or provide
-        a versioned ``GCF_`` or ``GCA_`` accession.
-
-        For non-human ``Latest`` requests, the newest assembly actually
-        available in EVA is selected.
-
-        A single value is propagated to all selected species. Multiple
-        values can be provided when one accession is required per species.
-
-        Only available when the selected source is NCBI.
-
-    overwrite : bool
-        If True, existing downloaded files are replaced.
-
-
-    ---------------------------------------------------------------------
-    Output
-    ---------------------------------------------------------------------
-
-    outputVCFs : SetOfVCFFiles
-        Set containing all successfully downloaded known-variant VCF files.
-
-        A ``SetOfVCFFiles`` is always created independently of whether one
-        or multiple species were selected.
-
-        Each ``VCFFile`` contains, when available:
-
-        - Scientific species name.
-        - Genome assembly.
-        - Effective data source.
-        - Variant database.
-        - Release identifier.
-        - Variant type.
-        - Compressed VCF file.
-        - VCF index file.
-
-        The effective source and database reflect where the VCF was
-        actually obtained.
-
-        Examples include:
-
-        - ``Ensembl`` / ``Ensembl Variation``
-        - ``NCBI`` / ``dbSNP``
-        - ``EVA`` / ``European Variation Archive``
-
-        The variant type is stored as ``known`` and downloaded VCF files
-        are marked as compressed.
-
-
-    ---------------------------------------------------------------------
-    Workflow
-    ---------------------------------------------------------------------
-
-    The protocol is executed in three main steps:
-
-    1. Resolve VCF information
-
-       The selected species, assemblies and releases are interpreted and
-       converted into source-specific metadata.
-
-       For Ensembl, ``Latest`` releases and assemblies are resolved using
-       Ensembl metadata.
-
-       For NCBI, required assembly metadata are resolved using NCBI
-       Datasets. Non-human ``Latest`` requests are deferred to EVA so that
-       the newest assembly actually containing an EVA VCF can be selected.
-
-    2. Download VCF files
-
-       For Ensembl, the protocol first searches the main Ensembl Variation
-       collection and then Ensembl Genomes when necessary.
-
-       For NCBI, the protocol searches the current dbSNP VCF release.
-
-       When dbSNP does not provide an appropriate VCF, or for non-human
-       ``Latest`` requests, EVA is used.
-
-       Available remote VCF indexes are downloaded together with their
-       corresponding VCF files.
-
-    3. Create output
-
-       Successfully downloaded files and their metadata are converted into
-       individual ``VCFFile`` objects and stored in the final
-       ``SetOfVCFFiles``.
-
-       Species for which no suitable VCF could be resolved or downloaded
-       are skipped and are not included in the output set. If no valid VCF
-       and index remain, the protocol raises an error rather than publishing
-       an empty output set.
-
-
-    ---------------------------------------------------------------------
-    Requirements
-    ---------------------------------------------------------------------
-
-    Ensembl downloads require:
-
-    - Internet access to the Ensembl REST API.
-    - Internet access to the Ensembl FTP server.
-    - Internet access to the Ensembl Genomes FTP server when fallback is
-      required.
-
-    NCBI downloads require:
-
-    - Internet access to NCBI.
-    - NCBI Datasets CLI (``datasets``).
-
-    EVA downloads require:
-
-    - Internet access to the European Variation Archive FTP server.
-
-    Local index generation requires bcftools and a sorted, BGZF-compressed VCF.
-
-    Required command-line programs must be available through the RNA-seq
-    environment configured by the Scipion-Chem plugin.
-
-
-    ---------------------------------------------------------------------
-    Notes
-    ---------------------------------------------------------------------
-
-    - Multiple species can be processed in a single protocol execution.
-
-    - Species are specified using scientific names.
-
-    - Species values can be separated by semicolons or commas.
-
-    - A single assembly or release parameter is automatically propagated
-      to all selected species.
-
-    - When multiple assembly or release values are provided, the number
-      of values must match the number of selected species.
-
-    - Ensembl searches the main Variation collection first and Ensembl
-      Genomes as a fallback.
-
-    - Selecting NCBI does not guarantee that the resulting VCF originates
-      from NCBI. EVA is automatically used when dbSNP does not provide a
-      suitable VCF.
-
-    - For non-human NCBI ``Latest`` requests, EVA determines the newest
-      assembly that actually provides a current-ID VCF.
-
-    - Explicit NCBI assembly accessions must be versioned ``GCF_`` or
-      ``GCA_`` accessions.
-
-    - EVA assembly matching preserves versioned accession identity. Name
-      aliases are checked against the accession in the VCF filename. Paired
-      GCF/GCA accessions are accepted only if NCBI confirms identical assemblies;
-      versions are never substituted based on their numeric identifier alone.
-
-    - Remote VCF indexes are downloaded when available. Otherwise a local
-      ``.csi`` index is generated with bcftools.
-
-    - VCF information is persisted atomically in ``vcfs.json`` between
-      protocol steps and after each download attempt. Failed species have
-      their output paths cleared so incomplete results are not published.
-
-    - Errors affecting one species do not necessarily prevent other
-      selected species from being processed.
-
-    - Species for which no VCF is successfully downloaded are omitted from
-      the final output set.
-
-    - The protocol always returns a ``SetOfVCFFiles`` to provide a
-      consistent output type for downstream Scipion protocols.
+    """Download indexed known-variant VCFs from Ensembl, NCBI or EVA.
+
+    Species, assembly and release are selected explicitly or resolved using
+    Latest. NCBI requests can use EVA when a suitable dbSNP resource is absent.
+    Provider resources are not biologically interchangeable for BQSR.
+    Multiple species are handled independently; successful files and metadata
+    are published as a SetOfVCFFiles.
+
+    Downloads are staged locally. Complete chromosome collections are joined
+    with bcftools; original indexes are not reused after concatenation or
+    repair. Records are checked strictly by default; optional repair retains
+    the original VCF and an exclusion report. Assembly labels alone do not
+    establish sequence or REF-allele compatibility with a reference FASTA.
     """
 
     # ---------------------------------------------------------------------
@@ -801,6 +293,10 @@ class ProtDownloadVCF(GenomicResourceMixin, EMProtocol):
         form.addSection(label='Download options')
 
         form.addParam('overwrite', BooleanParam, default=False, label='Overwrite existing files: ')
+        form.addParam('repairMalformedRecords', BooleanParam, default=False,
+                      label='Repair malformed records:', expertLevel=1,
+                      help='Explicitly exclude malformed records and retain the original and an exclusion report. '
+                           'By default malformed VCFs stop the download.')
 
         form.addParallelSection(threads=1, mpi=0)
 
@@ -948,17 +444,10 @@ class ProtDownloadVCF(GenomicResourceMixin, EMProtocol):
 
         for info in vcfInfo:
             try:
+                info['requestedRelease'] = info['release']
                 if info['release'].lower() == 'latest':
                     if latestRelease is None:
-                        try:
-                            latestRelease = self.getLatestEnsemblRelease()
-                        except RuntimeError as error:
-                            self.warning(
-                                'Could not resolve latest Ensembl release: {}. '
-                                'Trying Ensembl Genomes current directories.'
-                                .format(error)
-                            )
-                            latestRelease = 'current'
+                        latestRelease = self.getLatestEnsemblRelease()
 
                     info['release'] = str(latestRelease)
 
@@ -986,10 +475,9 @@ class ProtDownloadVCF(GenomicResourceMixin, EMProtocol):
         if assembly.lower() != 'latest':
             return assembly
 
-        defaultAssembly = info.get('defaultAssembly')
-
-        if defaultAssembly:
-            return defaultAssembly
+        if info.get('requestedRelease', 'Latest').lower() != 'latest':
+            raise RuntimeError('Specify an assembly for an explicit historical release; '
+                               'the current assembly cannot establish historical compatibility.')
 
         return self._getLatestEnsemblAssembly(info['ensemblName'])
 
@@ -1051,6 +539,10 @@ class ProtDownloadVCF(GenomicResourceMixin, EMProtocol):
                 info['assembly'] = self._getNcbiAssemblyName(info['accession'])
                 report = self._getNcbiAssemblyReport(info['accession'])
                 assemblyInfo = report.get('assemblyInfo') or report.get('assembly_info') or {}
+                status = str(assemblyInfo.get('assemblyStatus') or assemblyInfo.get('assembly_status') or '').lower()
+                if status in ('suppressed', 'retired'):
+                    raise RuntimeError('NCBI assembly {} is {}.'.format(info['accession'], status))
+                info['taxonomyId'] = self.validateNcbiOrganism(info['scientificName'], report.get('organism') or {})
                 paired = assemblyInfo.get('pairedAssembly') or assemblyInfo.get('paired_assembly') or {}
                 info['compatibleAccessions'] = [info['accession']]
                 different = paired.get('refseqGenbankAreDifferent',
@@ -1077,10 +569,7 @@ class ProtDownloadVCF(GenomicResourceMixin, EMProtocol):
 
         reports = []
         for source in ('RefSeq', 'GenBank'):
-            try:
-                reports = self._getNcbiAssemblyReports(taxon, source)
-            except RuntimeError as error:
-                self.warning('NCBI {} lookup failed for {}: {}'.format(source, taxon, error))
+            reports = self._getNcbiAssemblyReports(taxon, source)
             if reports:
                 break
 
@@ -1101,7 +590,8 @@ class ProtDownloadVCF(GenomicResourceMixin, EMProtocol):
                 or ''
             )
 
-        latestReport = max(reports, key=getReleaseDate)
+        latestReport = max(reports, key=lambda report: (getReleaseDate(report),
+                           report.get('accession') or report.get('currentAccession') or ''))
 
         accession = (
             latestReport.get('accession')
@@ -1278,7 +768,9 @@ class ProtDownloadVCF(GenomicResourceMixin, EMProtocol):
                 info['database'] = provider
 
                 if provider == 'Ensembl Genomes':
-                    info['release'] = 'current'
+                    if info.get('requestedRelease', '').lower() == 'latest':
+                        raise RuntimeError('The Ensembl Genomes release series differs from main Ensembl; '
+                                           'specify the desired Ensembl Genomes release explicitly.')
 
                 ensemblName = self._validateUrlComponent(info['ensemblName'], self.ENSEMBL_SPECIES)
 
@@ -1343,7 +835,7 @@ class ProtDownloadVCF(GenomicResourceMixin, EMProtocol):
             )
 
             try:
-                filename = self._findVCFInRemoteDirectory(mainUrl, info['scientificName'])
+                filename = self._findVCFInRemoteDirectory(mainUrl, info['scientificName'], info['assembly'])
                 return filename, mainUrl, 'Ensembl Variation'
 
             except RuntimeError as error:
@@ -1384,14 +876,15 @@ class ProtDownloadVCF(GenomicResourceMixin, EMProtocol):
         for division in self.ENSEMBL_GENOMES_DIVISIONS:
             division = self._validateUrlComponent(division, 'Ensembl Genomes division')
 
-            baseUrl = '{}{}/current/variation/vcf/{}/'.format(
+            baseUrl = '{}release-{}/{}/variation/vcf/{}/'.format(
                 self.ENSEMBL_GENOMES_FTP_BASE_URL,
+                self._validateUrlComponent(info['release'], 'Ensembl Genomes release'),
                 division,
                 ensemblName
             )
 
             try:
-                filename = self._findVCFInRemoteDirectory(baseUrl, info['scientificName'])
+                filename = self._findVCFInRemoteDirectory(baseUrl, info['scientificName'], info['assembly'])
                 return filename, baseUrl, division
 
             except RuntimeError:
@@ -1399,7 +892,7 @@ class ProtDownloadVCF(GenomicResourceMixin, EMProtocol):
 
         return None
 
-    def _findVCFInRemoteDirectory(self, url, scientificName):
+    def _findVCFInRemoteDirectory(self, url, scientificName, assembly=None):
         """Select a complete VCF or a collection of chromosome VCFs."""
 
         html = self._readRemoteDirectory(url)
@@ -1453,27 +946,26 @@ class ProtDownloadVCF(GenomicResourceMixin, EMProtocol):
 
             if match:
                 chromosome = match.group(1).upper()
+                if chromosome in chromosomeFiles:
+                    raise RuntimeError('Duplicate chromosome VCF for {}.'.format(chromosome))
                 chromosomeFiles[chromosome] = filename
 
         if chromosomeFiles:
-            # Require all autosomes to avoid silently publishing
-            # an incomplete reference.
-            required = {str(i) for i in range(1, 23)}
-
-            if scientificName.lower() == 'homo sapiens':
-                missing = required - set(chromosomeFiles)
-
-                if missing:
-                    raise RuntimeError(
-                        'Missing chromosome VCFs for {}: {}'.format(
-                            scientificName,
-                            ', '.join(sorted(missing, key=int))
-                        )
-                    )
-
-            chromosomeOrder = (
-                    [str(i) for i in range(1, 23)] + ['X', 'Y', 'MT']
-            )
+            data = self._requestJson(self.ENSEMBL_REST_ASSEMBLY_URL.format(speciesName),
+                                     'chromosomes for {}'.format(scientificName))
+            if assembly and data.get('assembly_name') != assembly:
+                raise RuntimeError('Cannot establish chromosome completeness: provider assembly {} differs from {}.'
+                                   .format(data.get('assembly_name'), assembly))
+            required = {str(region['name']).upper() for region in data.get('top_level_region', [])
+                        if region.get('coord_system') == 'chromosome'
+                        and re.fullmatch(r'[0-9]+|X|Y|MT', str(region.get('name', '')), re.IGNORECASE)}
+            if not required:
+                raise RuntimeError('Cannot establish the expected chromosomes for {}.'.format(scientificName))
+            missing = required - set(chromosomeFiles)
+            if missing:
+                raise RuntimeError('Missing chromosome VCFs for {}: {}'.format(
+                    scientificName, ', '.join(sorted(missing, key=self._naturalSortKey))))
+            chromosomeOrder = sorted(chromosomeFiles, key=self._naturalSortKey)
 
             filenames = [
                 chromosomeFiles[chromosome]
@@ -1695,6 +1187,10 @@ class ProtDownloadVCF(GenomicResourceMixin, EMProtocol):
         # The EVA VCF filename contains the assembly accession, e.g.
         # 9913_GCA_002263795.2_current_ids.vcf.gz.
         evaAccession = self._getEvaAccessionFromFilename(filename)
+        if not evaAccession:
+            raise RuntimeError('EVA filename does not identify a versioned assembly accession.')
+        report = self._getNcbiAssemblyReport(evaAccession)
+        info['taxonomyId'] = self.validateNcbiOrganism(info['scientificName'], report.get('organism') or {})
 
         info['assembly'] = evaAssembly
 
@@ -2404,7 +1900,12 @@ class ProtDownloadVCF(GenomicResourceMixin, EMProtocol):
                 self.warning('VCF header does not identify its assembly; compatibility with {} '
                              'could not be verified.'.format(assembly))
 
-        repaired = self._repairVCF(vcfFile)
+        allowRepair = hasattr(self, 'repairMalformedRecords') and self.repairMalformedRecords.get()
+        if allowRepair:
+            repaired = self._repairVCF(vcfFile)
+        else:
+            self._validateVCFRecords(vcfFile)
+            repaired = False
         # A provider index describes the unfiltered source and must never be
         # attached to a repaired file, including when resuming this protocol.
         if repaired or os.path.exists(vcfFile + '.excluded.tsv'):
@@ -2615,6 +2116,17 @@ class ProtDownloadVCF(GenomicResourceMixin, EMProtocol):
         except (OSError, ValueError):
             return summary
         skipped = [info for info in vcfsInfo if info.get('error')]
+        summary.insert(0, 'Requested species: {}; successful: {}; failed: {}'.format(
+            len(vcfsInfo), len(vcfsInfo) - len(skipped), len(skipped)))
+        for info in vcfsInfo:
+            if not info.get('error'):
+                index = info.get('indexFile') or ''
+                summary.append('{}: requested source {}; effective source {}; assembly {}; '
+                               'requested release {}; effective release {}; index {}; reference compatibility not checked.'
+                               .format(info.get('scientificName', 'unknown'), info.get('source', 'unknown'),
+                                       info.get('database', 'unknown'), info.get('assembly', 'unknown'),
+                                       info.get('requestedRelease', 'not recorded'), info.get('release') or 'not recorded',
+                                       os.path.splitext(index)[1] or 'not available'))
         if skipped:
             summary.append('Skipped species: {}'.format(len(skipped)))
             summary.extend('{}: {}'.format(info['scientificName'], info['error']) for info in skipped)

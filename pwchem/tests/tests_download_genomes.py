@@ -37,6 +37,32 @@ from pwchem.utils.utilsSpecies import GenomicResourceMixin
 class TestGenomicResourceHelpers(unittest.TestCase):
     """Offline regression checks for shared genome/VCF metadata helpers."""
 
+    def testEnsemblChoosesStandardReleaseAnnotation(self):
+        class Response:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+            def read(self):
+                return (b'<a href="Mus_musculus.GRCm39.116.abinitio.gtf.gz">a</a>'
+                        b'<a href="Mus_musculus.GRCm39.116.gtf.gz">b</a>'
+                        b'<a href="Mus_musculus.GRCm39.115.gtf.gz">c</a>')
+        protocol = ProtDownloadGenomes()
+        with patch.object(protocol, '_getEnsemblLocations', return_value=[(None, 'https://example.org/')]), \
+             patch('urllib.request.urlopen', return_value=Response()):
+            name, _, _ = protocol._findEnsemblFile('116', 'mus_musculus', 'gtf', '.gtf.gz',
+                                                   filenamePrefix='Mus_musculus.GRCm39.')
+        self.assertEqual(name, 'Mus_musculus.GRCm39.116.gtf.gz')
+
+    def testEmptyAnnotationIsNotValid(self):
+        with tempfile.NamedTemporaryFile(mode='w+') as handle:
+            handle.write('#!genome-build GRCm39\n')
+            handle.flush()
+            self.assertFalse(ProtDownloadGenomes._hasGtfRecords(handle.name))
+            handle.write('1\tensembl\tgene\t1\t10\t.\t+\t.\tgene_id "g";\n')
+            handle.flush()
+            self.assertTrue(ProtDownloadGenomes._hasGtfRecords(handle.name))
+
     def testSharedMethodsAreInherited(self):
         for cls in (ProtDownloadGenomes, ProtDownloadVCF):
             self.assertTrue(issubclass(cls, GenomicResourceMixin))

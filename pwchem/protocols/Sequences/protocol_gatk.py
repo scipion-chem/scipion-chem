@@ -440,7 +440,8 @@ class ProtGATK(GATKPreparationMixin, EMProtocol):
                 'Run GATK SplitNCigarReads. RNA-seq aligners use the N '
                 'CIGAR operator for reads spanning splice junctions. '
                 'This operation splits those reads into exon-like segments '
-                'and prepares the BAM for downstream GATK processing.'
+                'and prepares the BAM for downstream GATK processing. It can '
+                'alter splicing information used for transcript quantification.'
             )
         )
 
@@ -550,7 +551,9 @@ class ProtGATK(GATKPreparationMixin, EMProtocol):
         inputBam = self._getInputAfterSplit()
         self.validateBamFile(inputBam)
         self.ensureBamIndex(inputBam)
-        self.removeIndex(self._getRecalibrationTable())
+        # Delete the previous model before invoking GATK, including on reruns.
+        if os.path.lexists(self._getRecalibrationTable()):
+            os.remove(self._getRecalibrationTable())
         self.runTool('gatk', ['BaseRecalibrator', '-R', self.getPreparedReference(),
                                '-I', inputBam, '--known-sites', self._getPreparedKnownSites(),
                                '-O', self._getRecalibrationTable()])
@@ -590,6 +593,14 @@ class ProtGATK(GATKPreparationMixin, EMProtocol):
 
         outputAlignment.setIsSorted(True)
         outputAlignment.setCommand(self.readCommandHistory())
+        if self.splitNCigarReads.get():
+            # The aligner's statistics and log describe the input alignment,
+            # not the split alignment records. Unknown is distinct from zero.
+            for name in ('TotalReads', 'MappedReads', 'UniquelyMappedReads',
+                         'MultiMappedReads', 'UnmappedReads', 'MappingRate',
+                         'UniqueMappingRate', 'MultiMappingRate', 'UnmappedRate'):
+                getattr(outputAlignment, 'set' + name)(None)
+            outputAlignment.setLogFile(None)
 
         self._defineOutputs(outputAlignment=outputAlignment)
 
@@ -691,7 +702,16 @@ class ProtGATK(GATKPreparationMixin, EMProtocol):
             self.checkNonempty(self._getKnownSitesFile(), 'Known-sites VCF')
         except RuntimeError as error:
             return [str(error)]
-        return []
+        alignment, vcf = self.inputAlignment.get(), self._getSelectedVCF()
+        errors = []
+        for label, first, second in (
+                ('species', alignment.getReferenceScientificName(), vcf.getScientificName()),
+                ('assembly', alignment.getReferenceAssembly(), vcf.getAssembly())):
+            if first and second:
+                a, b = [str(value).strip().lower().replace('_', ' ') for value in (first, second)]
+                if a != b:
+                    errors.append('Known-sites {} does not match the alignment.'.format(label))
+        return errors
 
     def _validate(self):
         errors = []
@@ -752,7 +772,8 @@ class ProtGATK(GATKPreparationMixin, EMProtocol):
 
     @staticmethod
     def _formatVCFSummary(vcfFile):
-        values = [vcfFile.getScientificName(), vcfFile.getAssembly(), vcfFile.getSource()]
+        values = [vcfFile.getScientificName(), vcfFile.getAssembly(), vcfFile.getSource(),
+                  vcfFile.getDatabase(), vcfFile.getRelease(), vcfFile.getFileName()]
         return ' - '.join(value for value in values if value) or os.path.basename(vcfFile.getFileName())
 
     def _getAvailableVCFsSummary(self):
@@ -795,6 +816,12 @@ class ProtGATK(GATKPreparationMixin, EMProtocol):
         summary = [
             'Selected GATK operations: {}'.format(operations)
         ]
+        alignment = self.inputAlignment.get()
+        if alignment is not None:
+            summary.extend(['Sample: {}'.format(alignment.getSampleName() or 'unknown'),
+                            'Species: {}'.format(alignment.getReferenceScientificName() or 'unknown'),
+                            'Assembly: {}'.format(alignment.getReferenceAssembly() or 'unknown'),
+                            'Reference FASTA: {}'.format(alignment.getReferenceFasta() or 'unknown')])
 
         summary.extend(self._getAvailableVCFsSummary())
 
@@ -802,11 +829,20 @@ class ProtGATK(GATKPreparationMixin, EMProtocol):
             return summary
 
         summary.append('Output BAM: {}'.format(self.outputAlignment.getFileName()))
+        summary.append('Output index: {}'.format(self.outputAlignment.getIndexFile() or 'not available'))
+        summary.append('Completed operations: {}'.format(operations))
+        if self.splitNCigarReads.get():
+            summary.append('SplitNCigarReads can alter splicing information used for transcript quantification.')
 
         if self.baseRecalibrator.get():
             summary.append('Known-sites VCF: {}'.format(self._getKnownSitesFile()))
 
             summary.append('Recalibration table: {}'.format(self._getRecalibrationTable()))
+            summary.append('BQSR model calculated; {}'.format(
+                'recalibration applied' if self.applyBQSR.get() else 'recalibration not applied'))
+            summary.append('Reference sequence identity and VCF REF alleles: not checked.')
+        else:
+            summary.append('BQSR: not requested.')
 
         return summary
 

@@ -24,6 +24,7 @@
 # *
 # **************************************************************************
 import os
+import json
 import re
 import shutil
 import tempfile
@@ -129,27 +130,62 @@ class ProtVEP(GATKPreparationMixin, EMProtocol):
                 '--assembly', self.assembly.get(), '--uniprot', '--protein', '--symbol',
                 '--transcript_version', '--tsl', '--fork', self.numberOfThreads.get(),
                 '--no_stats', '--force_overwrite'])
-            annotationCount = sum(1 for _ in iterVepRows(raw))
-            self.info('Validated {} VEP annotations.'.format(annotationCount))
+            rawStats = self._annotationStatistics(raw)
+            self.info('Validated {} VEP annotation rows.'.format(rawStats['rows']))
             selected = os.path.join(work, 'missense.tsv')
             if self.selectMissense.get():
                 self.runTool('filter_vep', ['-i', raw, '-o', selected,
                     '--filter', 'Consequence is missense_variant', '--force_overwrite'])
-                for row in iterVepRows(selected):
-                    if 'missense_variant' not in row['Consequence'].replace('&', ',').split(','):
-                        raise RuntimeError('filter_vep produced a non-missense effect.')
+                selectedStats = self._annotationStatistics(selected, requireMissense=True)
+            else:
+                selectedStats = rawStats
+            with open(os.path.join(work, 'statistics.json'), 'w') as handle:
+                json.dump({'all': rawStats, 'selected': selectedStats}, handle, indent=2, sort_keys=True)
             destination = self._getExtraPath('annotation')
-            if os.path.isdir(destination):
-                shutil.rmtree(destination)
-            shutil.move(work, destination)
+            backup = None
+            try:
+                if os.path.exists(destination):
+                    backup = tempfile.mkdtemp(prefix='vep_previous_', dir=self._getExtraPath())
+                    os.rmdir(backup)
+                    os.replace(destination, backup)
+                os.replace(work, destination)
+            except OSError:
+                if backup and not os.path.exists(destination):
+                    os.replace(backup, destination)
+                    backup = None
+                raise
+            finally:
+                if backup and os.path.isdir(backup):
+                    shutil.rmtree(backup)
+
+    @staticmethod
+    def _annotationStatistics(path, requireMissense=False):
+        genes, transcripts, proteins = set(), set(), set()
+        count = 0
+        for row in iterVepRows(path):
+            if requireMissense and 'missense_variant' not in re.split(r'[,&]', row['Consequence']):
+                raise RuntimeError('filter_vep produced a non-missense effect.')
+            count += 1
+            for value, destination in ((row.get('Gene'), genes),
+                                       (row.get('Feature') if row.get('Feature_type') == 'Transcript' else None, transcripts),
+                                       (row.get('ENSP'), proteins)):
+                if value not in (None, '', '-', '.'):
+                    destination.add(value)
+        return {'rows': count, 'genes': len(genes), 'transcripts': len(transcripts), 'proteins': len(proteins)}
 
     def createOutputStep(self):
         obj = self.inputVCF.get()
+        with open(self._getExtraPath('annotation', 'statistics.json')) as handle:
+            statistics = json.load(handle)
         raw = VariantAnnotation(filename=self._getExtraPath('annotation', 'all.tsv'),
             scientificName=obj.getScientificName() or self.species.get().replace('_', ' ').capitalize(),
             assembly=self.assembly.get(), cacheVersion=self.cacheVersion.get(),
-            command=self.readCommandHistory())
+            command=self.readCommandHistory(), sourceVcf=obj.getFileName(), referenceFasta=obj.getReferenceFasta(),
+            statistics=json.dumps(statistics['all']), selection='all consequences',
+            referenceValidation='VCF header and declared species/assembly checked; REF alleles not checked')
         selected = raw.clone()
+        selected.setStatistics(json.dumps(statistics['selected']))
+        selected.setSelection('missense_variant' if self.selectMissense.get() else 'all consequences')
         if self.selectMissense.get():
             selected.setFileName(self._getExtraPath('annotation', 'missense.tsv'))
         self._defineOutputs(outputAllAnnotations=raw, outputAnnotations=selected)
@@ -157,4 +193,27 @@ class ProtVEP(GATKPreparationMixin, EMProtocol):
         self._defineSourceRelation(obj, selected)
 
     def _summary(self):
-        return ['Offline VEP; missense selection: {}.'.format(self.selectMissense.get())]
+        summary = ['Offline VEP; species: {}; assembly: {}; cache release: {}; missense selection: {}.'.format(
+            self.species.get(), self.assembly.get(), self.cacheVersion.get(), self.selectMissense.get())]
+        if hasattr(self, 'outputAnnotations'):
+            try:
+                allStats = json.loads(self.outputAllAnnotations.getStatistics() or '{}')
+                selected = json.loads(self.outputAnnotations.getStatistics() or '{}')
+                if not allStats or not selected:
+                    return summary + ['Annotation statistics unavailable for this execution.']
+            except (TypeError, ValueError):
+                return summary + ['Annotation statistics unavailable for this execution.']
+            summary.extend(['Input VCF: {}'.format(self.outputAnnotations.getSourceVcf()),
+                            'Annotation rows: {}; selected rows: {}.'.format(allStats['rows'], selected['rows']),
+                            'Selected genes: {}; transcripts: {}; proteins: {}.'.format(
+                                selected['genes'], selected['transcripts'], selected['proteins']),
+                            'Reference validation: {}'.format(self.outputAnnotations.getReferenceValidation()),
+                            'Counts are annotation rows; unique input alleles were not established.'])
+        return summary
+
+    def _methods(self):
+        if not hasattr(self, 'outputAnnotations'):
+            return []
+        return ['VCF variants were annotated with offline Ensembl VEP using the selected cache. '
+                '{}'.format('filter_vep selected missense annotations.' if self.selectMissense.get()
+                            else 'All annotated consequences were retained.')]

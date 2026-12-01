@@ -35,214 +35,24 @@ from pyworkflow.protocol.params import BooleanParam, PointerParam, IntParam
 from pwchem import Plugin
 from pwchem.constants import RNASEQ_DIC
 from pwchem.objects import FastqFile
-from pwchem.utils.utilsRNA import getFastqStats, runFastqc
+from pwchem.utils.utilsRNA import getFastqStats, getPairedFastqStats, runFastqc
 
 
 class ProtFastpFilter(EMProtocol):
+    """Filter single-end or paired-end FASTQ reads using fastp.
+
+    Defaults reproduce the CARVER command: 40 bp minimum length, four
+    threads and fastp quality and adapter defaults. Optional gzip output is
+    disabled by default. Input files are never modified. The output FastqFile
+    retains the number of reads for single-end data or pairs for paired-end
+    data and has a source relation to its input. Output FASTQs are validated
+    in streaming mode, including mate order, and compared with the fastp JSON.
+
+    HTML and JSON reports are generated on each run. Optional FastQC runs on
+    filtered reads; it is skipped if none remain. Empty output and the fastp
+    reports are retained. The RNA-seq environment must provide fastp and,
+    when requested, FastQC.
     """
-      Filter and preprocess FASTQ reads using fastp.
-
-      This protocol performs quality filtering and optional adapter trimming
-      on single-end or paired-end FASTQ datasets using fastp. It accepts a
-      ``FastqFile`` object as input and generates a new ``FastqFile`` containing
-      the filtered reads for downstream RNA-seq analyses.
-
-      Filtering can be configured according to read length, base quality,
-      percentage of unqualified bases, number of ambiguous bases (N), and
-      average read quality. Adapter trimming can also be enabled or disabled.
-
-      After filtering, the protocol calculates the number of reads and the
-      mean read length from the generated FASTQ file(s). For paired-end data,
-      both reads are processed together and the protocol verifies that the
-      resulting R1 and R2 files contain the same number of reads.
-
-      fastp HTML and JSON reports are generated automatically. Optionally,
-      FastQC can be executed on the filtered reads to provide an additional
-      quality-control assessment.
-
-
-      ---------------------------------------------------------------------
-      Input parameters
-      ---------------------------------------------------------------------
-
-      inputFastq : FastqFile
-          Input FASTQ dataset.
-
-          Both single-end and paired-end datasets are supported. Paired-end
-          inputs must contain both R1 and R2 FASTQ files.
-
-      runFastqc : bool
-          If True, FastQC is executed on the filtered FASTQ file(s).
-
-          FastQC is performed after fastp filtering.
-
-      lengthRequired : int
-          Minimum read length required after filtering. The default of 40
-          matches the reference RNA-seq script.
-
-          Reads shorter than this value are discarded.
-
-          Corresponds to the fastp option::
-
-              -l / --length_required
-
-      qualifiedQualityPhred : int
-          Minimum Phred quality score for a base to be considered qualified.
-
-          Corresponds to the fastp option::
-
-              -q / --qualified_quality_phred
-
-      unqualifiedPercentLimit : int
-          Maximum percentage of unqualified bases allowed in a read.
-
-          Reads exceeding this percentage are discarded.
-
-          Corresponds to the fastp option::
-
-              -u / --unqualified_percent_limit
-
-      nBaseLimit : int
-          Maximum number of ambiguous N bases allowed in a read.
-
-          Reads containing more N bases than this value are discarded.
-
-          Corresponds to the fastp option::
-
-              -n / --n_base_limit
-
-      averageQual : int
-          Minimum average quality score required for a read.
-
-          Reads with an average quality below this value are discarded.
-
-          Corresponds to the fastp option::
-
-              -e / --average_qual
-
-      disableAdapterTrimming : bool
-          If True, automatic adapter trimming performed by fastp is disabled.
-
-          Corresponds to the fastp option::
-
-              -A / --disable_adapter_trimming
-
-
-      ---------------------------------------------------------------------
-      Output
-      ---------------------------------------------------------------------
-
-      outputFastq : FastqFile
-          Filtered FASTQ dataset.
-
-          The output object contains:
-
-          - Filtered FASTQ file path(s).
-          - Sample name.
-          - Sequencing type (single-end or paired-end).
-          - Number of reads after filtering.
-          - Mean read length after filtering.
-          - fastp HTML report.
-          - fastp JSON report.
-          - FastQC HTML report(s), when requested and reads remain.
-
-          The output has a source relation to the input FastqFile. For paired-end
-          data, the stored read count is the number of pairs (records per file),
-          while the fastp JSON total_reads count includes both mates.
-
-          Filtered FASTQ files are stored uncompressed.
-
-
-      ---------------------------------------------------------------------
-      Workflow
-      ---------------------------------------------------------------------
-
-      The protocol performs the following steps:
-
-      1. Retrieve the input FASTQ file(s) and sequencing metadata.
-
-      2. Execute fastp using the selected filtering parameters.
-
-      3. Generate the filtered FASTQ file(s) together with the fastp HTML
-         and JSON reports.
-
-      4. Calculate the number of reads and mean read length from the filtered
-         FASTQ file(s).
-
-      5. For paired-end datasets, verify that R1 and R2 contain the same
-         number of reads.
-
-      6. Check that the FASTQ record count agrees with the fastp JSON report.
-         If requested and reads remain, execute FastQC on the filtered reads.
-
-      7. Create the output ``FastqFile`` containing the filtered files,
-         statistics and quality-control reports.
-
-
-      ---------------------------------------------------------------------
-      Notes
-      ---------------------------------------------------------------------
-
-      - Both single-end and paired-end FASTQ datasets are supported.
-
-      - Input files must contain FASTQ quality scores.
-
-      - The minimum read length is not limited by the stored input mean read
-        length: variable-length datasets can contain longer reads. A value
-        above the mean may therefore be valid, but can discard many reads.
-
-      - Filtered FASTQ files are written in uncompressed FASTQ format.
-
-      - Output filenames are generated from a sanitized version of the input
-        sample name. Directory separators and special characters are replaced
-        with underscores; the original name is preserved in output metadata.
-
-      - If the input sample does not have a sample name, ``sample`` is used.
-
-      - For paired-end datasets, R1 and R2 are filtered together.
-
-      - The protocol verifies that filtered paired-end files contain the
-        same number of reads.
-
-      - For paired-end datasets, the stored read length corresponds to the
-        mean of the R1 and R2 mean read lengths.
-
-      - FastQC, when enabled, is executed on the filtered reads rather than
-        on the original input files.
-
-      - fastp HTML and JSON reports are required and must be non-empty. The
-        JSON report must be readable and its retained-read count must match
-        the FASTQ outputs. This does not validate every FASTQ record field.
-
-      - If no reads pass filtering, the empty FASTQ outputs and fastp reports
-        are retained, the output count is zero and optional FastQC is skipped
-        with a warning. Review filtering thresholds before downstream alignment.
-
-      - Input FASTQ files must exist, be non-empty and, for paired-end data,
-        refer to different files even when symbolic links are used.
-
-      - Parameters follow fastp 0.24.0 limits: qualified and average quality
-        0-93, unqualified bases 0-100 percent, N bases 0-50, minimum length
-        zero or greater, and 1-16 threads.
-
-      - fastp HTML and JSON reports are always generated. Previous files at
-        the generated output paths are removed before execution, so an old
-        report or FASTQ cannot hide a missing result on a repeated run.
-
-      - Generated fastp and FastQC reports are stored as attributes of the
-        output ``FastqFile`` object.
-
-
-      ---------------------------------------------------------------------
-      Requirements
-      ---------------------------------------------------------------------
-
-      The following programs must be available through the RNA-seq
-      environment configured by the Scipion-Chem plugin:
-
-      - fastp
-      - FastQC, when ``runFastqc`` is enabled
-      """
 
     _label = 'fastp filter'
 
@@ -254,12 +64,7 @@ class ProtFastpFilter(EMProtocol):
                       label='Input FASTQ: ',
                       help='Input FASTQ dataset to be filtered.')
 
-        form.addParam('runFastqc', BooleanParam,
-                      default=False,
-                      label='Run FastQC: ',
-                      help='Execute FastQC on the filtered FASTQ files.')
-
-        form.addSection(label='Fastp parameters')
+        form.addSection(label='Quality filtering')
 
         form.addParam('lengthRequired', IntParam,
                       default=40,
@@ -291,12 +96,19 @@ class ProtFastpFilter(EMProtocol):
                       help='Reads with average quality below this value will be discarded. '
                            'Corresponds to fastp option -e / --average_qual.')
 
+        form.addSection(label='Adapter trimming')
         form.addParam('disableAdapterTrimming', BooleanParam,
                       default=False,
                       label='Disable adapter trimming: ',
                       help='Disable fastp adapter trimming. '
                            'Corresponds to fastp option -A / --disable_adapter_trimming.')
 
+        form.addSection(label='Output')
+        form.addParam('compressOutput', BooleanParam, default=False,
+                      label='Compress output FASTQ (gzip): ')
+        form.addSection(label='Quality control')
+        form.addParam('runFastqc', BooleanParam, default=False,
+                      label='Run FastQC: ', help='Execute FastQC on the filtered FASTQ files.')
         form.addParallelSection(threads=4, mpi=0)
 
     def _insertAllSteps(self):
@@ -332,8 +144,10 @@ class ProtFastpFilter(EMProtocol):
         outDir = self._getExtraPath('fastp')
         os.makedirs(outDir, exist_ok=True)
 
-        out1 = os.path.join(outDir, f'{fileStem}_filtered_R1.fastq')
-        out2 = os.path.join(outDir, f'{fileStem}_filtered_R2.fastq') if isPaired else None
+        compressed = self.compressOutput.get() if hasattr(self, 'compressOutput') else False
+        extension = '.fastq.gz' if compressed else '.fastq'
+        out1 = os.path.join(outDir, f'{fileStem}_filtered_R1{extension}')
+        out2 = os.path.join(outDir, f'{fileStem}_filtered_R2{extension}') if isPaired else None
         reportHtml = os.path.join(outDir, f'{fileStem}_fastp.html')
         reportJson = os.path.join(outDir, f'{fileStem}_fastp.json')
 
@@ -362,7 +176,7 @@ class ProtFastpFilter(EMProtocol):
         outputFastq = FastqFile()
         outputFastq.setFileName(out1)
         outputFastq.setIsPaired(isPaired)
-        outputFastq.setIsCompressed(False)
+        outputFastq.setIsCompressed(compressed)
         outputFastq.setFormat('FASTQ')
         outputFastq.setHasQuality(True)
         outputFastq.setReadLength(readLength)
@@ -392,12 +206,10 @@ class ProtFastpFilter(EMProtocol):
             if not os.path.isfile(path) or os.path.getsize(path) == 0:
                 raise RuntimeError(f'fastp report is missing or empty: {path}')
 
-        numReads, readLength = getFastqStats(outputFiles[0])
-        if len(outputFiles) == 2:
-            numReads2, readLength2 = getFastqStats(outputFiles[1])
-            if numReads != numReads2:
-                raise RuntimeError('Filtered paired FASTQ files have different numbers of reads: '
-                                   f'R1={numReads} R2={numReads2}')
+        stats = getPairedFastqStats(*outputFiles) if len(outputFiles) == 2 else [getFastqStats(outputFiles[0])]
+        numReads, readLength = stats[0]
+        if len(stats) == 2:
+            _, readLength2 = stats[1]
             readLength = int(round((readLength + readLength2) / 2))
 
         self._validateFastpReadCount(reportJson, numReads * len(outputFiles))
@@ -475,50 +287,39 @@ class ProtFastpFilter(EMProtocol):
         return errors
 
     def _summary(self):
-        summary = []
-
-        inputFastq = self.inputFastq.get()
-
-        summary.extend([
-            'FASTQ filtering with fastp',
-            f'Minimum read length: {self.lengthRequired.get()}',
-            f'Threads: {self.numberOfThreads.get()}',
-            f'Qualified quality phred: {self.qualifiedQualityPhred.get()}',
-            f'Unqualified percent limit: {self.unqualifiedPercentLimit.get()}',
-            f'N base limit: {self.nBaseLimit.get()}',
-            f'Average quality: {self.averageQual.get()}',
-            f"Adapter trimming: {('disabled' if self.disableAdapterTrimming.get() else 'enabled')}",
-        ])
-
-        if inputFastq:
-            summary.append(f'Input: {inputFastq.getFileName()}')
-            if (inputFastq.getReadLength() or 0) > 0:
-                summary.append(
-                    f'Input read length: {inputFastq.getReadLength()} bp'
-                )
-            if (inputFastq.getNumReads() or 0) > 0:
-                summary.append(
-                    f'Input number of reads: {inputFastq.getNumReads()}'
-                )
-            summary.append(
-                f'Sequencing type: '
-                f'{"paired-end" if inputFastq.isPaired() else "single-end"}'
-            )
-
-        if hasattr(self, 'outputFastq'):
-            outputFastq = self.outputFastq
-
-            if outputFastq.getReadLength() > 0:
-                summary.append(
-                    f'Output read length: {outputFastq.getReadLength()} bp'
-                )
-
-            summary.append(f'Output number of reads: {outputFastq.getNumReads()}')
-
-        fastqcStatus = self._getFastqcStatus()
-        summary.append(f'FastQC: {fastqcStatus}')
-
-        return summary
+        obj = getattr(self, 'outputFastq', None)
+        if obj is None:
+            return ['Output FASTQ not available yet.', 'FastQC: {}'.format(self._getFastqcStatus())]
+        paired = obj.isPaired()
+        unit = 'read pairs' if paired else 'reads'
+        result = ['Sample name: {}'.format(obj.getSampleName()),
+                  'Sequencing type: {}'.format('paired-end' if paired else 'single-end'),
+                  'Output compression: {}'.format('gzip' if obj.isCompressed() else 'none')]
+        try:
+            with open(obj.getFastpJson()) as handle:
+                data = json.load(handle)['summary']
+            before, after = data['before_filtering'], data['after_filtering']
+            n1, n2 = before.get('total_reads'), after.get('total_reads')
+            if isinstance(n1, int) and isinstance(n2, int) and (not paired or (n1 % 2 == n2 % 2 == 0)):
+                divisor = 2 if paired else 1
+                result.extend(['Input {}: {}'.format(unit, n1 // divisor),
+                               'Retained {}: {}'.format(unit, n2 // divisor),
+                               'Discarded {}: {}'.format(unit, (n1 - n2) // divisor),
+                               'Retention: {}'.format('{:.2f}%'.format(100 * n2 / n1) if n1 else 'unavailable')])
+            for label, key in [('Q20', 'q20_rate'), ('Q30', 'q30_rate'), ('GC content', 'gc_content')]:
+                def fmt(value):
+                    return '{:.2f}%'.format(value * 100) if isinstance(value, (int, float)) else 'unavailable'
+                result.append('{} before / after: {} / {}'.format(
+                    label, fmt(before.get(key)) if n1 else 'unavailable',
+                    fmt(after.get(key)) if n2 else 'unavailable'))
+            for label, values in [('before', before), ('after', after)]:
+                bases, count = values.get('total_bases'), values.get('total_reads')
+                length = '{:.2f} bp'.format(bases / count) if isinstance(bases, (int, float)) and count else 'unavailable'
+                result.append('Mean read length {}: {}'.format(label, length))
+        except (OSError, ValueError, KeyError, TypeError):
+            result.append('fastp statistics unavailable')
+        result.append('FastQC: {}'.format(self._getFastqcStatus()))
+        return result
 
     def _getFastqcStatus(self):
         if not self.runFastqc.get():

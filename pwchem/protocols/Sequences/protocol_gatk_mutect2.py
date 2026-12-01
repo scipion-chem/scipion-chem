@@ -37,6 +37,7 @@ from pwem.protocols import EMProtocol
 
 from pwchem.utils.utilsRNA import GATKPreparationMixin
 from pwchem.objects import VCFFile
+from .protocol_cufflinks import ProtCufflinks
 
 
 class ProtGATKMutect2(GATKPreparationMixin, EMProtocol):
@@ -329,7 +330,7 @@ class ProtGATKMutect2(GATKPreparationMixin, EMProtocol):
 
     _label = 'GATK Mutect2'
 
-    VARIANT_TYPES = ['SNVs and indels', 'SNVs only', 'Indels only']
+    VARIANT_TYPES = ['All variant types', 'SNVs only', 'Indels only']
 
     def _defineParams(self, form):
         form.addSection(label='Input')
@@ -404,7 +405,7 @@ class ProtGATKMutect2(GATKPreparationMixin, EMProtocol):
                  'Selection is applied after calling and optional filtering. '
                  'SNVs only keeps GATK SNP records; indels only keeps INDEL '
                  'records. Mixed and multi-nucleotide substitution records '
-                 'are excluded in either exclusive mode. SNVs and indels '
+                 'are excluded in either exclusive mode. All variant types '
                  'retains all Mutect2 calls.'
         )
         form.addParam(
@@ -697,13 +698,27 @@ class ProtGATKMutect2(GATKPreparationMixin, EMProtocol):
         if all(path and os.path.isfile(path) for path in (tumorBam, normalBam)) and os.path.samefile(tumorBam, normalBam):
             errors.append('Tumor and normal must be different BAM files, including aliases.')
         if all(path and os.path.isfile(path) for path in (tumorRef, normalRef)) and not os.path.samefile(tumorRef, normalRef):
-            errors.append('Tumor and normal must refer to the same reference FASTA file.')
+            try:
+                if ProtCufflinks._fastaDigests(tumorRef) != ProtCufflinks._fastaDigests(normalRef):
+                    errors.append('Tumor and normal reference FASTA sequences or contig order differ.')
+            except (OSError, ValueError) as error:
+                errors.append('Cannot compare reference FASTA sequences: {}.'.format(error))
+        for getter, label in (('getReferenceScientificName', 'species'), ('getReferenceAssembly', 'assembly')):
+            a, b = getattr(tumor, getter)(), getattr(normal, getter)()
+            if a and b and str(a).strip().lower().replace('_', ' ') != str(b).strip().lower().replace('_', ' '):
+                errors.append('Tumor and normal {} metadata differ.'.format(label))
 
     def _validateResources(self, errors):
         for enabled, pointer, index, stem, option in self._resourceInputs():
             if enabled.get():
                 try:
-                    self._getSelectedResource(pointer, index)
+                    vcf = self._getSelectedResource(pointer, index)
+                    tumor = self.inputTumor.get()
+                    for label, first, second in (
+                            ('species', tumor.getReferenceScientificName(), vcf.getScientificName()),
+                            ('assembly', tumor.getReferenceAssembly(), vcf.getAssembly())):
+                        if first and second and str(first).strip().lower().replace('_', ' ') != str(second).strip().lower().replace('_', ' '):
+                            errors.append('{} resource {} differs from tumor alignment.'.format(stem, label))
                 except RuntimeError as error:
                     errors.append('{} resource: {}'.format(stem, error))
 
@@ -720,6 +735,29 @@ class ProtGATKMutect2(GATKPreparationMixin, EMProtocol):
             if self.outputVCF.getNormalSample():
                 summary.append('Normal sample: {}'.format(self.outputVCF.getNormalSample()))
             summary.append('Output VCF: {}'.format(self.outputVCF.getFileName()))
+            summary.append('Original Mutect2 candidates: {}'.format(self._getUnfilteredVcf()))
+            if self.variantType.get() != 0:
+                summary.append('Unfiltered selected records: {}'.format(self.outputUnfilteredVCF.getFileName()))
+            summary.append('Index: {}'.format(self.outputVCF.getIndexFile() or 'not available'))
+            summary.append('Species: {}; assembly: {}'.format(self.outputVCF.getScientificName() or 'unknown',
+                                                               self.outputVCF.getAssembly() or 'unknown'))
+            if not self.filterCalls.get():
+                summary.append('Both VCF outputs refer to the same unfiltered result.')
+            else:
+                summary.append('FilterMutectCalls annotates candidates; failed records remain in the output.')
+            summary.append('Reference sequence identity and VCF REF alleles for external resources: not checked.')
+            summary.append('Technical checks do not establish that tumor and normal are biologically matched.')
+            summary.append('Contamination and orientation-bias models are not calculated in this protocol.')
+        for enabled, pointer, index, stem, option in self._resourceInputs():
+            if enabled.get():
+                try:
+                    vcf = self._getSelectedResource(pointer, index)
+                    summary.append('{} resource: {} (source: {}, release: {})'.format(
+                        stem, vcf.getFileName(), vcf.getSource() or 'unknown', vcf.getRelease() or 'unknown'))
+                except RuntimeError:
+                    summary.append('{} resource: unavailable'.format(stem))
+            else:
+                summary.append('{} resource: not requested'.format(stem))
         return summary
 
     def _methods(self):

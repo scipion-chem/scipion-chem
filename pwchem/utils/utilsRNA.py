@@ -33,6 +33,7 @@ import stat
 import struct
 import tempfile
 import zlib
+from itertools import zip_longest
 
 from pwchem import Plugin
 from pwchem.constants import CUFFLINKS_DIC, RNASEQ_DIC
@@ -48,6 +49,63 @@ def openFastq(fn):
     return gzip.open(fn, 'rt') if fn.endswith('.gz') else open(fn, 'r')
 
 
+def _fastqRecords(fn):
+    """Stream validated four-line records as header and sequence length."""
+    try:
+        with openFastq(fn) as handle:
+            record = 0
+            while True:
+                header = handle.readline()
+                if not header:
+                    break
+                record += 1
+                sequence, separator, quality = (handle.readline() for _ in range(3))
+                if not header.startswith('@') or not separator.startswith('+'):
+                    raise RuntimeError('Invalid FASTQ header or separator in {} at record {}.'.format(fn, record))
+                if not sequence or not quality:
+                    raise RuntimeError('Truncated FASTQ record {} in {}.'.format(record, fn))
+                length = len(sequence.rstrip('\r\n'))
+                if length != len(quality.rstrip('\r\n')):
+                    raise RuntimeError('Sequence and quality lengths differ in {} at record {}.'.format(fn, record))
+                yield header, length
+    except (OSError, EOFError, UnicodeError, zlib.error) as error:
+        raise RuntimeError('Could not read FASTQ {}: {}'.format(fn, error)) from error
+
+
+def getPairedFastqStats(fn1, fn2):
+    """Validate mate identity and order while computing the two file statistics.
+
+    Recognize /1 and /2 suffixes and Illumina CASAVA mate fields. Identical
+    identifiers without mate markers are accepted; explicit markers must agree
+    with the input mate and with each other.
+    """
+    totals = [0, 0]
+    count = 0
+    for pair in zip_longest(_fastqRecords(fn1), _fastqRecords(fn2)):
+        count += 1
+        if None in pair:
+            raise RuntimeError('Paired FASTQ files have different number of reads at record {}.'.format(count))
+        ids = []
+        for mate, (header, length) in enumerate(pair, 1):
+            fields = header[1:].split()
+            if not fields:
+                raise RuntimeError('Empty FASTQ identifier at record {}.'.format(count))
+            identifier = fields[0]
+            markers = []
+            if identifier.endswith(('/1', '/2')):
+                markers.append(int(identifier[-1]))
+                identifier = identifier[:-2]
+            if len(fields) > 1 and re.match(r'^[12]:', fields[1]):
+                markers.append(int(fields[1][0]))
+            if not identifier or any(marker != mate for marker in markers):
+                raise RuntimeError('Invalid mate identifier for R{} at record {}: {}'.format(mate, count, header.strip()))
+            ids.append(identifier)
+            totals[mate - 1] += length
+        if ids[0] != ids[1]:
+            raise RuntimeError('Paired FASTQ identifiers differ at record {}: {} != {}'.format(count, *ids))
+    return [(count, int(round(total / count)) if count else 0) for total in totals]
+
+
 def getFastqStats(fn):
     """Count FASTQ records and calculate their rounded mean sequence length.
 
@@ -57,29 +115,10 @@ def getFastqStats(fn):
     RuntimeError with their record number. Wrapped FASTQ is not supported.
     An empty file returns (0, 0), including an empty gzip stream.
     """
-    numReads = 0
-    totalLength = 0
-    try:
-        with openFastq(fn) as handle:
-            while True:
-                header = handle.readline()
-                if not header:
-                    break
-                record = numReads + 1
-                sequence = handle.readline()
-                separator = handle.readline()
-                quality = handle.readline()
-                if not header.startswith('@') or not separator.startswith('+'):
-                    raise RuntimeError('Invalid FASTQ header or separator in {} at record {}.'.format(fn, record))
-                if not sequence or not quality:
-                    raise RuntimeError('Truncated FASTQ record {} in {}.'.format(record, fn))
-                length = len(sequence.rstrip('\r\n'))
-                if length != len(quality.rstrip('\r\n')):
-                    raise RuntimeError('Sequence and quality lengths differ in {} at record {}.'.format(fn, record))
-                numReads += 1
-                totalLength += length
-    except (OSError, EOFError, UnicodeError, zlib.error) as error:
-        raise RuntimeError('Could not read FASTQ {}: {}'.format(fn, error)) from error
+    numReads = totalLength = 0
+    for _, length in _fastqRecords(fn):
+        numReads += 1
+        totalLength += length
     return numReads, int(round(totalLength / numReads)) if numReads else 0
 
 
@@ -91,8 +130,8 @@ def runFastqc(protocol, fastqFiles):
     protocol
         Scipion protocol executing FastQC.
     fastqFiles : iterable of paths
-        Non-empty FASTQ files. Names must produce distinct report basenames,
-        even when inputs are located in different directories.
+        Non-empty FASTQ files. Colliding report names are placed in separate
+        mate directories.
 
     Returns
     -------
@@ -107,9 +146,26 @@ def runFastqc(protocol, fastqFiles):
     Input files are not changed. An empty input list is an error.
     """
     fastqFiles = [os.fspath(path) for path in fastqFiles]
-    reportNames = getFastqcReportNames(fastqFiles)
+    reportNames = getFastqcReportNames(fastqFiles, allowDuplicates=True)
     outDir = protocol._getExtraPath('fastqc')
     os.makedirs(outDir, exist_ok=True)
+    if len(set(reportNames)) != len(reportNames):
+        reports = []
+        with tempfile.TemporaryDirectory(prefix='run_', dir=outDir) as tmpDir:
+            for index, (path, name) in enumerate(zip(fastqFiles, reportNames), 1):
+                mateDir = os.path.join(tmpDir, str(index))
+                os.makedirs(mateDir)
+                arguments = ' '.join(shlex.quote(value) for value in ['-o', mateDir, path])
+                Plugin.runCondaCommand(protocol, arguments, RNASEQ_DIC, 'fastqc')
+                report = os.path.join(mateDir, name + HTML_EXTENSION)
+                if not os.path.isfile(report) or not os.path.getsize(report):
+                    raise RuntimeError('FastQC HTML report is missing or empty: {}'.format(name))
+            for index, name in enumerate(reportNames, 1):
+                target = os.path.join(outDir, 'mate{}'.format(index))
+                os.makedirs(target, exist_ok=True)
+                publishFastqcReports([name], os.path.join(tmpDir, str(index)), target)
+                reports.append(os.path.join(target, name + HTML_EXTENSION))
+        return reports
     with tempfile.TemporaryDirectory(prefix='run_', dir=outDir) as tmpDir:
         arguments = ' '.join(shlex.quote(path) for path in ['-o', tmpDir, *fastqFiles])
         Plugin.runCondaCommand(protocol, arguments, RNASEQ_DIC, 'fastqc')
@@ -117,7 +173,7 @@ def runFastqc(protocol, fastqFiles):
     return [os.path.join(outDir, name + HTML_EXTENSION) for name in reportNames]
 
 
-def getFastqcReportNames(fastqFiles):
+def getFastqcReportNames(fastqFiles, allowDuplicates=False):
     if not fastqFiles:
         raise ValueError('At least one FASTQ file is required for FastQC.')
     reportNames = []
@@ -130,7 +186,7 @@ def getFastqcReportNames(fastqFiles):
                 baseName = baseName[:-len(extension)]
                 break
         reportNames.append(baseName + '_fastqc')
-    if len(set(reportNames)) != len(reportNames):
+    if not allowDuplicates and len(set(reportNames)) != len(reportNames):
         raise ValueError('FASTQ inputs produce duplicate FastQC report names. Use distinct filenames.')
     return reportNames
 

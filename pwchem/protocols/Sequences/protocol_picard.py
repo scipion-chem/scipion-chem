@@ -28,7 +28,7 @@ import csv
 import math
 import os
 
-from pyworkflow.protocol.params import BooleanParam, PointerParam
+from pyworkflow.protocol.params import BooleanParam, PointerParam, StringParam
 from pwem.protocols import EMProtocol
 
 from pwchem.utils.utilsRNA import GATKPreparationMixin
@@ -283,9 +283,14 @@ class ProtPicard(GATKPreparationMixin, EMProtocol):
                 'metadata to the BAM header, including sample, library and '
                 'sequencing-platform information. Read groups are required '
                 'by several downstream GATK tools. The sample name is taken '
-                'automatically from the input AlignmentFile.'
+                'automatically from the input AlignmentFile. Existing read groups '
+                'are replaced by one group, potentially losing library information.'
             )
         )
+
+        form.addParam('sampleName', StringParam, default='', allowsNull=True,
+                      expertLevel=1, condition='addReadGroups', label='Override sample name:',
+                      help='Optional SM value. Otherwise use the input sample name or sample.')
 
         form.addParam(
             'markDuplicates',
@@ -295,7 +300,8 @@ class ProtPicard(GATKPreparationMixin, EMProtocol):
             help=(
                 'Run Picard MarkDuplicates. Reads that are likely to be PCR '
                 'or optical duplicates are marked in the BAM file. They are '
-                'not removed. A duplication metrics file is also generated.'
+                'not removed, although downstream tools may exclude them. RNA-seq '
+                'duplication can reflect transcript expression and is not necessarily PCR duplication.'
             )
         )
 
@@ -340,6 +346,10 @@ class ProtPicard(GATKPreparationMixin, EMProtocol):
         header = self._getExtraPath('input.header.sam')
         self.runTool('samtools', ['view', '-H', '-o', header, bam])
         contigs, groups, sortOrder = self.readSamHeader(header)
+        if self.addReadGroups.get() and len(groups) > 1:
+            self.warning('AddOrReplaceReadGroups replaces {} read groups with one; library and unit information may be lost.'.format(len(groups)))
+        if self.addReadGroups.get() and self._getInputSampleName(self.inputAlignment.get()) == 'sample':
+            self.warning('The generic sample name may conflict with a matched normal in Mutect2.')
         if not self.addReadGroups.get():
             self._checkExistingReadGroups(groups, sortOrder)
         if self.reorderBam.get():
@@ -425,9 +435,15 @@ class ProtPicard(GATKPreparationMixin, EMProtocol):
         output.setIndexFile(finalBai)
         output.setIsIndexed(True)
         output.setIsSorted(True)
-        output.setCommand(self.readCommandHistory())
         if self.addReadGroups.get():
-            output.setSampleName(self._getInputSampleName(alignment))
+            header = self._getExtraPath('output.header.sam')
+            self.runTool('samtools', ['view', '-H', '-o', header, finalBam])
+            _, groups, _ = self.readSamHeader(header)
+            sample = self._getInputSampleName(alignment)
+            if len(groups) != 1 or groups[0].get('SM') != sample:
+                raise RuntimeError('Output BAM read group does not contain the expected sample name.')
+            output.setSampleName(sample)
+        output.setCommand(self.readCommandHistory())
         self._defineOutputs(outputAlignment=output)
         self._defineSourceRelation(self.inputAlignment, output)
 
@@ -466,9 +482,9 @@ class ProtPicard(GATKPreparationMixin, EMProtocol):
     def _getCommandFile(self):
         return self._getExtraPath('picard_commands.txt')
 
-    @staticmethod
-    def _getInputSampleName(alignment):
-        return (alignment.getSampleName() or '').strip() or 'sample'
+    def _getInputSampleName(self, alignment):
+        override = getattr(self, 'sampleName', None)
+        return ((override.get() if override is not None else '') or alignment.getSampleName() or '').strip() or 'sample'
 
     # -------------------------------------------------------
     # Validation and reporting
@@ -527,6 +543,9 @@ class ProtPicard(GATKPreparationMixin, EMProtocol):
     def parseDuplicationMetricRow(row):
         if None in row or any(value is None for value in row.values()):
             raise ValueError('Malformed Picard duplication metrics row.')
+        if row['PERCENT_DUPLICATION'] in ('', '?'):
+            row['PERCENT_DUPLICATION'] = None
+            return row
         try:
             fraction = float(row['PERCENT_DUPLICATION'])
         except (TypeError, ValueError) as error:
@@ -552,21 +571,37 @@ class ProtPicard(GATKPreparationMixin, EMProtocol):
     def _readDuplicationPercentages(cls, path):
         """Return percentages for the summary using the same metrics as the viewer."""
         return [(row['LIBRARY'] or 'unknown library', 100 * row['PERCENT_DUPLICATION'])
-                for row in cls._readDuplicationMetrics(path)]
+                for row in cls._readDuplicationMetrics(path) if row['PERCENT_DUPLICATION'] is not None]
 
     def _summary(self):
         operations = ' -> '.join(self._getSelectedOperationNames())
         if not hasattr(self, 'outputAlignment'):
             return ['Selected Picard operations: {}'.format(operations)]
         summary = ['Picard operations: {}'.format(operations),
+                   'Sample: {}'.format(self.outputAlignment.getSampleName() or 'unknown'),
+                   'Species: {}; assembly: {}'.format(self.outputAlignment.getReferenceScientificName() or 'unknown',
+                                                       self.outputAlignment.getReferenceAssembly() or 'unknown'),
+                   'Completed operations: {}'.format(operations),
+                   'Output index: {}'.format(self.outputAlignment.getIndexFile() or 'unavailable'),
                    'Output BAM: {}'.format(self.outputAlignment.getFileName())]
+        if self.addReadGroups.get() and self.outputAlignment.getSampleName() == 'sample':
+            summary.append('Warning: generic sample name can conflict in tumor-normal analysis.')
         if self.markDuplicates.get():
             metrics = self._getMarkDuplicatesMetricsFile()
             summary.append('Duplication metrics: {}'.format(metrics))
             try:
-                summary.extend('Duplication ({}): {:.2f}%'.format(library, percentage)
-                               for library, percentage in self._readDuplicationPercentages(metrics))
-            except (OSError, ValueError) as error:
+                rows = self._readDuplicationMetrics(metrics)
+                summary.extend('Duplication ({}): {:.2f}%'.format(row['LIBRARY'] or 'unknown library',
+                                                                  100 * row['PERCENT_DUPLICATION'])
+                               for row in rows if row['PERCENT_DUPLICATION'] is not None)
+                counts = [tuple(int(row[key]) for key in ('UNPAIRED_READS_EXAMINED', 'READ_PAIRS_EXAMINED',
+                            'UNPAIRED_READ_DUPLICATES', 'READ_PAIR_DUPLICATES')) for row in rows]
+                examined = sum(unpaired + 2 * pairs for unpaired, pairs, _, _ in counts)
+                duplicates = sum(unpaired + 2 * pairs for _, _, unpaired, pairs in counts)
+                if examined and 0 <= duplicates <= examined:
+                    summary.append('Global duplication: {:.2f}% ({} duplicate reads / {} examined reads)'.format(
+                        100 * duplicates / examined, duplicates, examined))
+            except (OSError, ValueError, KeyError, TypeError) as error:
                 summary.append('Duplication percentage unavailable: {}'.format(error))
         return summary
 

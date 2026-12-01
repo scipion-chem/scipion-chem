@@ -25,9 +25,11 @@
 # **************************************************************************
 
 import json
+import gzip
 import os
 import re
 import shlex
+import tempfile
 import zlib
 
 from pyworkflow.utils.path import copyFile
@@ -41,263 +43,12 @@ from pwchem.utils.utilsRNA import GATKPreparationMixin
 
 
 class ProtImportVCF(EMProtocol):
-    """
-    Import one or more known-variant VCF files.
-
-    This protocol imports local Variant Call Format (VCF) files into
-    Scipion and creates a ``SetOfVCFFiles`` that can be used as input for
-    downstream genomic and variant-processing protocols.
-
-    Multiple VCF files can be imported in a single protocol execution.
-    Each imported file is represented by an independent ``VCFFile`` object
-    containing the VCF path and the available variant metadata.
-
-    Existing indexes (.tbi, .csi, .idx) can be imported. If no index is
-    specified, the protocol looks for a neighboring index and, if needed,
-    creates one for supported VCF formats.
-
-
-    ---------------------------------------------------------------------
-    Input parameters
-    ---------------------------------------------------------------------
-
-    vcfsData : str
-        JSON list describing the VCF files to import. At least one entry
-        is required, and every entry must be an object. Metadata and paths
-        must be strings; optional fields can be omitted or set to null.
-        Relative paths are resolved against the execution working directory.
-
-        Each entry can contain the following fields:
-
-        scientificName
-            Scientific name of the organism associated with the variants.
-
-            For example::
-
-                Homo sapiens
-                Mus musculus
-
-        assembly
-            Genome assembly associated with the VCF.
-
-            For example::
-
-                GRCh38
-                GRCm39
-
-        vcfFile
-            Path to the local VCF file to import.
-
-            This field is required. Supported extensions are ``.vcf`` and
-            ``.vcf.gz``. Compressed inputs must use BGZF, as required for
-            genomic indexing; ordinary gzip is rejected.
-
-        indexFile
-            Optional path to an existing VCF index.
-
-            BGZF VCFs accept Tabix (``.tbi``) or CSI (``.csi``) indexes.
-            Plain VCFs accept Tribble (``.idx``) indexes. Other extensions
-            and incompatible VCF/index combinations are rejected.
-
-        The ``vcfsData`` parameter is normally configured through the
-        corresponding Scipion wizard rather than edited manually.
-
-
-    ---------------------------------------------------------------------
-    Imported VCF
-    ---------------------------------------------------------------------
-
-    Each configured VCF file is copied into the protocol output directory.
-
-    Imported files are renamed using the scientific name and, when
-    available, the genome assembly. Metadata are trimmed, and characters
-    unsuitable for filenames, including path separators, are replaced by
-    underscores. Missing names use ``variants``. Numeric suffixes keep
-    entries with identical or equivalent names from overwriting each other.
-
-    For example, a VCF configured as::
-
-        scientificName = Mus musculus
-        assembly = GRCm39
-
-    is stored using a name based on::
-
-        Mus_musculus_GRCm39_variants
-
-    The original VCF extension is preserved. Compressed ``.vcf.gz`` files
-    therefore remain compressed after import. The original VCF and index
-    files are read without modification; downstream objects reference the
-    local copies rather than depending on the source paths.
-
-    Each imported VCF is represented by a ``VCFFile`` object with the
-    following metadata:
-
-    scientificName
-        Scientific name provided during import, when available.
-
-    assembly
-        Genome assembly provided during import, when available.
-
-    source
-        Set to ``Imported``.
-
-    database
-        Set to ``Local``.
-
-    variantType
-        Set to ``known``.
-
-    isCompressed
-        Determined from whether the imported VCF filename ends in ``.gz``.
-
-
-    ---------------------------------------------------------------------
-    VCF index
-    ---------------------------------------------------------------------
-
-    An existing VCF index can optionally be imported together with the
-    corresponding VCF.
-
-    For Tabix indexes (``.tbi``), the imported index is stored as::
-
-        <imported_vcf>.tbi
-
-    For CSI indexes (``.csi``), the imported index is stored as::
-
-        <imported_vcf>.csi
-
-    Tribble indexes (``.idx``) are stored as ``<imported_vcf>.idx``
-    beside a plain VCF. Index types are not converted during copying.
-
-    The resulting index path is stored in the corresponding ``VCFFile``
-    object.
-
-    A supplied index must exist and be non-empty. A compatible index is
-    reused only when it is at least as recent as the source VCF and its
-    binary signature matches the expected index format. An unusable supplied
-    index generates a warning, then neighboring compatible indexes are tried.
-    For BGZF VCFs, Tabix is preferred to CSI when both are usable.
-
-    If no usable index is available, the protocol generates a .tbi index for
-    BGZF-compressed .vcf.gz using bcftools, or an .idx index for plain .vcf
-    using GATK. Previously imported local indexes are removed before copying
-    or generating the new index, so they cannot mask a failed execution or
-    remain associated with a replaced VCF. Generated signatures are checked
-    before publication. The input VCF is never modified.
-
-    Signature and timestamp checks do not inspect every index entry or prove
-    that a supplied index belongs to this exact VCF. The user must provide
-    correctly paired source files. In particular, a CSI index remains CSI;
-    GATK preprocessing can generate a local Tribble/Tabix index when it
-    requires a different index type.
-
-
-    ---------------------------------------------------------------------
-    Output
-    ---------------------------------------------------------------------
-
-    outputVCFs : SetOfVCFFiles
-        Set containing all imported VCF files.
-
-        A ``SetOfVCFFiles`` is created independently of the number of VCF
-        files configured for import.
-
-        Each ``VCFFile`` contains:
-
-        - Path to the copied VCF file.
-        - Scientific name, when provided.
-        - Genome assembly, when provided.
-        - Source set to ``Imported``.
-        - Database set to ``Local``.
-        - Variant type set to ``known``.
-        - Compression status.
-        - VCF index path (imported or generated).
-
-        Each object is labelled using the scientific name and genome
-        assembly when available.
-
-
-    ---------------------------------------------------------------------
-    Workflow
-    ---------------------------------------------------------------------
-
-    The protocol performs the following steps for each configured VCF:
-
-    1. Read the VCF configuration from ``vcfsData``.
-
-    2. Generate an output filename using the scientific name and genome
-       assembly when available.
-
-    3. Copy the VCF file into the protocol output directory.
-
-    4. Create a ``VCFFile`` object and assign the available metadata.
-
-    5. Copy an existing index (explicit or adjacent) or generate one,
-       then associate it with the ``VCFFile``.
-
-    6. Add the resulting ``VCFFile`` to the output ``SetOfVCFFiles``.
-
-
-    ---------------------------------------------------------------------
-    Validation
-    ---------------------------------------------------------------------
-
-    Before execution, the protocol verifies that:
-
-    - The VCF configuration is a JSON list of objects with valid field types.
-    - At least one VCF has been configured.
-    - Every configured entry contains a VCF file.
-    - Every VCF file exists, is non-empty and has a supported extension.
-    - Compressed VCFs have a valid initial BGZF block.
-    - A VCF version declaration and valid column header are present.
-    - Declared contig names and sample names are not duplicated.
-    - Every specified index exists, is non-empty and has a compatible suffix.
-
-    Scientific name, genome assembly and VCF index are optional.
-
-    Header checks reuse the same routines as GATK input preparation. They
-    accept sites-only VCFs and valid headers without variant records; they
-    do not scan all variants, verify REF alleles against a FASTA or establish
-    assembly compatibility. Index generation retains the external tools'
-    validation, including ordering requirements. No reference FASTA is
-    required for this import protocol.
-
-
-    ---------------------------------------------------------------------
-    Notes
-    ---------------------------------------------------------------------
-
-    - Multiple VCF files can be imported in a single protocol execution.
-
-    - Input VCF files are copied into the protocol output directory.
-
-    - The original VCF files are not modified.
-
-    - Both BGZF-compressed and uncompressed VCF files can be imported.
-
-    - ``.vcf.gz`` extensions are preserved when generating the imported
-      filename.
-
-    - Imported VCF files are classified as known variants. This metadata
-      label does not certify their suitability as BQSR known sites, a
-      Mutect2 germline population resource or a panel of normals. Those
-      uses require appropriately prepared biological resources.
-
-    - The source of imported VCF objects is stored as ``Imported`` and
-      their database as ``Local``.
-
-    - Scientific name and genome assembly metadata are optional.
-
-    - VCF index files are optional inputs; missing indexes are generated.
-
-    - Existing ``.tbi`` and ``.csi`` indexes are associated directly with
-      the copied VCF using the standard VCF index naming convention.
-
-    - Index generation requires bcftools (.vcf.gz) or GATK (.vcf) in
-      the RNASEQ_DIC environment. BGZF VCFs must be sorted.
-
-    - The protocol always returns a ``SetOfVCFFiles`` to provide a
-      consistent output type for downstream Scipion protocols.
+    """Import local plain or BGZF VCFs as a SetOfVCFFiles.
+
+    Files are copied into the project with an imported or locally generated
+    index. Header validation does not establish complete record integrity or
+    compatibility with a reference; imported index identity is not proven.
+    Resource type is supplied by the user and does not certify suitability.
     """
 
     VCF_GZ_EXTENSION = '.vcf.gz'
@@ -334,7 +85,7 @@ class ProtImportVCF(EMProtocol):
     def _normalizeVCFEntry(cls, entry, index):
         if not isinstance(entry, dict):
             raise ValueError('VCF {} must be a JSON object.'.format(index))
-        fields = ('scientificName', 'assembly', 'vcfFile', 'indexFile')
+        fields = ('scientificName', 'assembly', 'database', 'release', 'resourceType', 'vcfFile', 'indexFile')
         return {field: cls._normalizeVCFValue(entry.get(field), field, index) for field in fields}
 
     @staticmethod
@@ -357,8 +108,27 @@ class ProtImportVCF(EMProtocol):
         source = vcfData['vcfFile']
         extension = self.VCF_GZ_EXTENSION if source.endswith(self.VCF_GZ_EXTENSION) else '.vcf'
         importedVCF = self._getExtraPath(safeName + '_variants' + extension)
-        copyFile(source, importedVCF)
-        importedIndex = self._ensureVCFIndex(source, importedVCF, vcfData['indexFile'])
+        with tempfile.TemporaryDirectory(prefix='vcf_import_', dir=self._getExtraPath()) as stage:
+            stagedVCF = os.path.join(stage, os.path.basename(importedVCF))
+            copyFile(source, stagedVCF)
+            stagedIndex = self._ensureVCFIndex(source, stagedVCF, vcfData['indexFile'])
+            importedIndex = importedVCF + os.path.splitext(stagedIndex)[1]
+            GATKPreparationMixin.readVCFContigs(stagedVCF)
+            opener = gzip.open if extension == self.VCF_GZ_EXTENSION else open
+            with opener(stagedVCF, 'rt') as handle:
+                version = handle.readline().strip().partition('=')[2]
+                samples = []
+                for line in handle:
+                    if line.startswith('#CHROM\t'):
+                        samples = line.rstrip('\r\n').split('\t')[9:]
+                        break
+            origin = 'generated' if not self._isUsableIndex(vcfData['indexFile'], source) and not self._findAdjacentVCFIndex(source) else 'imported'
+            os.replace(stagedVCF, importedVCF)
+            for suffix in ('.tbi', '.csi', '.idx'):
+                oldIndex = importedVCF + suffix
+                if os.path.lexists(oldIndex):
+                    os.remove(oldIndex)
+            os.replace(stagedIndex, importedIndex)
 
         vcf = VCFFile(filename=importedVCF)
         if vcfData['scientificName']:
@@ -366,8 +136,14 @@ class ProtImportVCF(EMProtocol):
         if vcfData['assembly']:
             vcf.setAssembly(vcfData['assembly'])
         vcf.setSource('Imported')
-        vcf.setDatabase('Local')
-        vcf.setVariantType('known')
+        vcf.setDatabase(vcfData.get('database') or None)
+        vcf.setRelease(vcfData.get('release') or None)
+        vcf.setResourceType(vcfData.get('resourceType') or 'Unspecified')
+        vcf.setVariantType(None)
+        vcf.setIndexOrigin(origin)
+        vcf.setVcfVersion(version)
+        vcf.setSampleNames(json.dumps(samples))
+        vcf.setValidationStatus('Header checked; body and reference not fully validated')
         vcf.setIsCompressed(extension == self.VCF_GZ_EXTENSION)
         vcf.setIndexFile(importedIndex)
         label = vcfData['scientificName'] or 'VCF'
@@ -435,7 +211,7 @@ class ProtImportVCF(EMProtocol):
 
         os.makedirs(self._getExtraPath(), exist_ok=True)
         outputVCFs = SetOfVCFFiles().create(outputPath=self._getPath())
-        outputVCFs.setObjLabel('Known variants VCFs')
+        outputVCFs.setObjLabel('Imported VCFs')
         usedNames = set()
         try:
             for vcfData in vcfsData:
@@ -489,3 +265,24 @@ class ProtImportVCF(EMProtocol):
             return self._validateFiles(self._getVCFsData())
         except ValueError as error:
             return [str(error)]
+
+    def _summary(self):
+        if not hasattr(self, 'outputVCFs'):
+            return ['No VCFs imported.']
+        summary = ['Imported VCFs: {}'.format(self.outputVCFs.getSize())]
+        for obj in self.outputVCFs:
+            summary.append('{}; assembly: {}; database: {}; release: {}; resource: {}; samples: {}; compression: {}; index: {} ({}); {}'.format(
+                obj.getScientificName() or 'unknown', obj.getAssembly() or 'unknown', obj.getDatabase() or 'unknown',
+                obj.getRelease() or 'unknown', obj.getResourceType() or 'unspecified',
+                len(json.loads(obj.getSampleNames() or '[]')), 'BGZF' if obj.isCompressed() else 'none',
+                os.path.splitext(obj.getIndexFile() or '')[1] or 'missing', obj.getIndexOrigin() or 'unknown',
+                obj.getValidationStatus() or 'not checked'))
+            if obj.getIndexOrigin() == 'imported':
+                summary.append('WARNING: index signature and timestamp do not prove correspondence to this VCF.')
+        return summary
+
+    def _methods(self):
+        if not hasattr(self, 'outputVCFs'):
+            return []
+        return ['Local VCF files were copied into the project with compatible supplied or locally generated indexes. '
+                'No biological filtering or normalization was applied.']

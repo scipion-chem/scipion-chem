@@ -42,6 +42,7 @@ from pyworkflow.viewer import Viewer, DESKTOP_TKINTER
 from pwchem import Plugin
 from pwchem.constants import RNASEQ_DIC
 from pwchem.objects import AlignmentFile
+from pwchem.utils.utilsRNA import GATKPreparationMixin
 
 
 BASH_EXECUTABLE = '/bin/bash'
@@ -145,6 +146,9 @@ class AlignmentViewer(Viewer):
         """Prepare files and start IGV without blocking the Scipion event loop."""
         batchFile = None
         try:
+            if fastaFile:
+                job['messages'].put(('status', 'Checking the local reference and alignment...'))
+                self._checkReferenceCompatibility(alignmentFile, fastaFile)
             if gtfFile:
                 gtfFile = self._prepareAnnotation(gtfFile, job)
             if job['cancel'].is_set():
@@ -152,22 +156,25 @@ class AlignmentViewer(Viewer):
             job['messages'].put(('status', 'Finding the initial locus...'))
             batchFile = self._createIgvBatchFile(alignmentFile, fastaFile, gtfFile, indexFile)
             if job['cancel'].is_set():
-                os.remove(batchFile)
+                self._removeBatchFiles(batchFile)
                 return
             job['messages'].put(('status', 'Starting IGV...'))
-            self._launchIgv(batchFile, job)
+            self._launchIgv(batchFile, job, fastaFile)
             job['messages'].put(('done', ''))
         except Exception as error:
             if batchFile and os.path.isfile(batchFile):
-                os.remove(batchFile)
+                self._removeBatchFiles(batchFile)
             if not job['cancel'].is_set():
                 logging.getLogger(__name__).exception('Could not open the IGV viewer')
                 job['messages'].put(('error', str(error)))
 
-    def _launchIgv(self, batchFile, job):
+    def _launchIgv(self, batchFile, job, fastaFile=None):
+        # IGV loads its default genome before running a batch script. Supply
+        # the local reference at startup to avoid a network request for hg38.
+        genomeOption = ' -g {}'.format(shlex.quote(os.path.abspath(fastaFile))) if fastaFile else ''
         command = (
             Plugin.getEnvActivationCommand(RNASEQ_DIC) +
-            ' && exec igv -b {}'.format(shlex.quote(batchFile))
+            ' && exec igv{} -b {}'.format(genomeOption, shlex.quote(batchFile))
         )
 
         with tempfile.NamedTemporaryFile(prefix='scipion_igv_', suffix='.log', delete=False) as log:
@@ -277,10 +284,16 @@ class AlignmentViewer(Viewer):
     @staticmethod
     def _removeBatchAfterExit(process, batchFile):
         process.wait()
-        try:
-            os.remove(batchFile)
-        except FileNotFoundError:
-            pass
+        AlignmentViewer._removeBatchFiles(batchFile)
+
+    @staticmethod
+    def _removeBatchFiles(batchFile):
+        for path in (batchFile, batchFile + '.fa', batchFile + '.fa.fai',
+                     batchFile + '.fa.gz', batchFile + '.fa.gz.fai', batchFile + '.fa.gz.gzi'):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
 
     @staticmethod
     def _batchPath(path):
@@ -301,12 +314,23 @@ class AlignmentViewer(Viewer):
             alignmentFile, fastaFile
         )
 
-        lines = ['new']
+        fd, batchFile = tempfile.mkstemp(prefix='scipion_igv_', suffix='.batch', text=True)
+        lines = []
 
         if fastaFile:
+            genome = os.path.abspath(fastaFile)
+            if any(character.isspace() for character in genome):
+                # IGV's genome command retains quotation marks, unlike load.
+                genome = batchFile + ('.fa.gz' if fastaFile.endswith('.gz') else '.fa')
+                os.symlink(os.path.abspath(fastaFile), genome)
+                os.symlink(os.path.abspath(fastaFile + '.fai'), genome + '.fai')
+                if os.path.isfile(fastaFile + '.gzi'):
+                    os.symlink(os.path.abspath(fastaFile + '.gzi'), genome + '.gzi')
             lines.append(
-                'genome {}'.format(self._batchPath(fastaFile))
+                'genome {}'.format(genome)
             )
+
+        lines.append('new')
 
         if gtfFile:
             lines.append(
@@ -335,18 +359,34 @@ class AlignmentViewer(Viewer):
             'collapse'
         )
 
-        fd, batchFile = tempfile.mkstemp(
-            prefix='scipion_igv_',
-            suffix='.batch',
-            text=True
-        )
-
         with os.fdopen(fd, 'w') as outputFile:
             outputFile.write(
                 '\n'.join(lines) + '\n'
             )
 
         return batchFile
+
+    def _checkReferenceCompatibility(self, alignmentFile, fastaFile):
+        """Check the local index and BAM header without scanning alignment records."""
+        self._checkFile(fastaFile + '.fai', 'Reference FASTA index')
+        try:
+            contigs = GATKPreparationMixin.readFastaIndex(fastaFile + '.fai')
+            command = (Plugin.getEnvActivationCommand(RNASEQ_DIC) + ' && samtools view -H ' +
+                       shlex.quote(os.path.abspath(alignmentFile)))
+            header = subprocess.check_output(command, shell=True, executable=BASH_EXECUTABLE,
+                                             env=Plugin.getEnviron(), stderr=subprocess.PIPE,
+                                             text=True, timeout=30)
+            with tempfile.NamedTemporaryFile(mode='w+', suffix='.sam') as handle:
+                handle.write(header)
+                handle.flush()
+                sequences, _, _ = GATKPreparationMixin.readSamHeader(handle.name)
+            mismatches = [name for name, length in sequences.items() if contigs.get(name) != length]
+            if mismatches:
+                raise RuntimeError('BAM sequences are missing from the FASTA index or have different lengths: {}'.format(
+                    ', '.join(mismatches[:10])))
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            raise RuntimeError('Could not validate the reference and BAM header: {}'.format(
+                getattr(error, 'stderr', None) or error)) from error
 
     def _getFirstMappedRegion(
             self,

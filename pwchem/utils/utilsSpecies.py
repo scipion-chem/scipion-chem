@@ -26,6 +26,7 @@
 import json
 import os
 import re
+import shlex
 
 
 COMMON_SPECIES = {
@@ -189,6 +190,39 @@ class GenomicResourceMixin:
         if not releases:
             raise RuntimeError('The Ensembl REST response does not contain releases.')
         return max(int(release) for release in releases)
+
+    def getNcbiTaxonomyIds(self, taxon, includeParents=False):
+        """Resolve NCBI taxonomy identifiers using Datasets, including lineage when requested."""
+        from pwchem import Plugin
+        from pwchem.constants import RNASEQ_DIC
+        output = self._getTmpPath('taxonomy_{}.jsonl'.format(self.safeName(taxon)))
+        if os.path.exists(output):
+            os.remove(output)
+        args = 'summary taxonomy taxon {} {} --as-json-lines > {}'.format(
+            shlex.quote(str(taxon)), '--parents' if includeParents else '', shlex.quote(output))
+        try:
+            Plugin.runCondaCommand(self, args, RNASEQ_DIC, 'datasets')
+            records = self.readJsonLines(output)
+            identifiers = {str(record.get('taxonomy', {}).get('taxId')) for record in records
+                           if record.get('taxonomy', {}).get('taxId') is not None}
+            if not identifiers:
+                raise RuntimeError('No taxonomy identifier returned for {}.'.format(taxon))
+            return identifiers
+        finally:
+            if os.path.exists(output):
+                os.remove(output)
+
+    def validateNcbiOrganism(self, requested, organism):
+        """Require the requested taxon to be the assembly taxon or its ancestor."""
+        taxid = organism.get('taxId') or organism.get('tax_id')
+        if not taxid:
+            raise RuntimeError('NCBI assembly report does not contain an organism taxonomy ID.')
+        requestedIds = self.getNcbiTaxonomyIds(requested)
+        if len(requestedIds) != 1:
+            raise RuntimeError('NCBI taxonomy query is ambiguous for {}.'.format(requested))
+        if not requestedIds.intersection(self.getNcbiTaxonomyIds(taxid, includeParents=True)):
+            raise RuntimeError('NCBI assembly organism taxid {} is incompatible with {}.'.format(taxid, requested))
+        return str(taxid)
 
     @staticmethod
     def readJsonLines(filename):

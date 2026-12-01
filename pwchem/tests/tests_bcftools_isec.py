@@ -95,6 +95,40 @@ class TestBCFToolsIsec(unittest.TestCase):
         self.protocol.selection.set(99)
         self.assertTrue(self.protocol._validate())
 
+    def testRejectSameFile(self):
+        self.protocol.inputSecond.set(self.inputs[0])
+        self.assertTrue(any('different VCF' in message for message in self.protocol._validate()))
+
+    def testMultiallelicDuplicatesAndIndels(self):
+        binary = shutil.which('bcftools', path=os.environ.get('RNASEQ_TEST_BIN', os.environ.get('PATH')))
+        if not binary:
+            self.skipTest('bcftools not available; set RNASEQ_TEST_BIN.')
+        records = [
+            ['1\t10\t.\tA\tC,G\t.\tPASS\t.', '1\t20\t.\tA\tC\t.\tPASS\t.',
+             '1\t20\t.\tA\tC\t.\tPASS\t.', '1\t30\t.\tAA\tA\t.\tPASS\t.'],
+            ['1\t10\t.\tA\tC\t.\tPASS\t.', '1\t20\t.\tA\tC\t.\tPASS\t.',
+             '1\t31\t.\tAA\tA\t.\tPASS\t.']]
+        for obj, rows in zip(self.inputs, records):
+            with open(obj.getFileName(), 'w') as handle:
+                handle.write('##fileformat=VCFv4.2\n##contig=<ID=1,length=100>\n'
+                             '#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n')
+                handle.write('\n'.join(rows) + '\n')
+        def run(program, args):
+            subprocess.run([binary] + [str(arg) for arg in args], check=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        with patch.object(self.protocol, 'runTool', side_effect=run):
+            self.protocol.compareStep()
+        partitions = []
+        for filename in ('0000.vcf', '0001.vcf', '0002.vcf', '0003.vcf'):
+            with open(self.protocol._getExtraPath('partitions', filename)) as handle:
+                partitions.append([line.split('\t')[:5] for line in handle if not line.startswith('#')])
+        self.assertEqual([row[1] for row in partitions[2]], ['20'])
+        self.assertEqual([row[1] for row in partitions[3]], ['20'])
+        self.assertIn('10', [row[1] for row in partitions[0]])
+        self.assertIn('10', [row[1] for row in partitions[1]])
+        self.assertIn('30', [row[1] for row in partitions[0]])
+        self.assertIn('31', [row[1] for row in partitions[1]])
+
     def testRealAlleleIntersection(self):
         binary = shutil.which('bcftools', path=os.environ.get('RNASEQ_TEST_BIN', os.environ.get('PATH')))
         if not binary:

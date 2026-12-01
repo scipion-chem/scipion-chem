@@ -779,10 +779,12 @@ class ProtRNASeqAlignment(EMProtocol):
         logFile = self._getExtraPath('hisat2_alignment.log')
 
         threads = self.numberOfThreads.get()
+        hisatThreads = max(1, threads // 2)
+        sortThreads = max(0, threads - hisatThreads - 1)
 
         hisatArgs = [
             '-x {}'.format(self.quote(os.path.abspath(self._getExtraPath('hisat2_index', 'genome')))),
-            '-p {}'.format(threads)
+            '-p {}'.format(hisatThreads)
         ]
 
         if self.hisat2Dta.get():
@@ -806,15 +808,25 @@ class ProtRNASeqAlignment(EMProtocol):
         ).format(
             hisat=' '.join(hisatArgs),
             log=self.quote(logFile),
-            threads=threads,
+            threads=sortThreads,
             bam=self.quote(bamFile)
         )
 
-        pipeline = 'hisat2 {}'.format(pipelineArgs)
+        temporarySam = self._getExtraPath('hisat2_alignment.tmp.sam')
+        if threads == 1:
+            pipeline = 'hisat2 {} -S {} 2> {} && samtools sort -@ 0 -o {} {}'.format(
+                ' '.join(hisatArgs), self.quote(temporarySam), self.quote(logFile),
+                self.quote(bamFile), self.quote(temporarySam))
+        else:
+            pipeline = 'hisat2 {}'.format(pipelineArgs)
         args = '-o pipefail -c {}'.format(shlex.quote(pipeline))
         command = 'bash {}'.format(args)
 
-        Plugin.runCondaCommand(self, args, RNASEQ_DIC, 'bash')
+        try:
+            Plugin.runCondaCommand(self, args, RNASEQ_DIC, 'bash')
+        finally:
+            if os.path.exists(temporarySam):
+                os.remove(temporarySam)
 
         self._indexBam(bamFile)
 
@@ -900,8 +912,10 @@ class ProtRNASeqAlignment(EMProtocol):
         multiReads = self._toInt(values.get('Number of reads mapped to multiple loci'))
         multiRate = self._toPercent(values.get('% of reads mapped to multiple loci'))
 
-        mappedReads = uniqueReads + multiReads
-        unmappedReads = max(0, totalReads - mappedReads)
+        mappedReads = uniqueReads + multiReads if uniqueReads is not None and multiReads is not None else None
+        # STAR's remainder includes reads mapped to too many loci as well as
+        # unmapped reads; it cannot be labelled as an unmapped read count.
+        unmappedReads = None
 
         mappingRate = self._percentage(mappedReads, totalReads)
         unmappedRate = self._percentage(unmappedReads, totalReads)
@@ -915,7 +929,9 @@ class ProtRNASeqAlignment(EMProtocol):
             'mappingRate': mappingRate,
             'uniqueMappingRate': uniqueRate,
             'multiMappingRate': multiRate,
-            'unmappedRate': unmappedRate
+            'unmappedRate': unmappedRate,
+            'unit': 'pairs' if self.inputFastq.get().isPaired() else 'reads',
+            'starMetrics': values
         }
 
     def _parseHisat2Statistics(self):
@@ -928,7 +944,7 @@ class ProtRNASeqAlignment(EMProtocol):
             text = inputFile.read()
 
         totalReads = self._firstRegexInt(text, r'^\s*(\d+)\s+reads;')
-        if totalReads == 0:
+        if totalReads is None:
             totalReads = self._firstRegexInt(text, r'^\s*(\d+)\s+\(.+\)\s+were paired;')
 
         overallRate = self._firstRegexFloat(text, r'([\d.]+)%\s+overall alignment rate')
@@ -954,12 +970,9 @@ class ProtRNASeqAlignment(EMProtocol):
 
             multiReads = self._firstRegexInt(text, r'^\s*(\d+)\s+\([\d.]+%\)\s+aligned >1 times$')
 
-        mappedReads = uniqueReads + multiReads
-        unmappedReads = max(0, totalReads - mappedReads)
-
-        if not fastqObj.isPaired() and totalReads > 0 and mappedReads == 0 and overallRate > 0:
-            mappedReads = int(round(totalReads * overallRate / 100.0))
-            unmappedReads = max(0, totalReads - mappedReads)
+        mappedReads = uniqueReads + multiReads if uniqueReads is not None and multiReads is not None else None
+        remaining = totalReads - mappedReads if totalReads is not None and mappedReads is not None and totalReads >= mappedReads else None
+        unmappedReads = None if fastqObj.isPaired() else remaining
 
         return {
             'totalReads': totalReads,
@@ -972,18 +985,15 @@ class ProtRNASeqAlignment(EMProtocol):
             ),
             'uniqueMappingRate': self._percentage(uniqueReads, totalReads),
             'multiMappingRate': self._percentage(multiReads, totalReads),
-            'unmappedRate': self._percentage(unmappedReads, totalReads)
+            'unmappedRate': self._percentage(unmappedReads, totalReads),
+            'unit': 'pairs' if fastqObj.isPaired() else 'reads',
+            'overallAlignmentRate': overallRate,
+            'notConcordantPairs': remaining if fastqObj.isPaired() else None,
+            'discordantPairs': self._firstRegexInt(text, r'^\s*(\d+)\s+\([\d.]+%\)\s+aligned discordantly 1 time$') if fastqObj.isPaired() else None
         }
 
     def _completeStatisticsWithSamtools(self, statistics):
-        """
-        Use samtools flagstat as a fallback for total and mapped reads.
-
-        STAR and HISAT2 count paired-end records differently in their logs,
-        so the aligner log remains the primary source. flagstat is used only
-        when a value could not be parsed. The BAM path is derived from the
-        selected aligner, never from the persisted JSON metadata.
-        """
+        """Record flagstat alignment counts separately from sequencing reads."""
         bamFile = os.path.abspath(self._getAlignmentBam())
         self._validateAlignmentFile(bamFile)
         flagstatFile = self._getExtraPath('alignment_flagstat.txt')
@@ -1008,23 +1018,8 @@ class ProtRNASeqAlignment(EMProtocol):
         flagstatTotal = self._firstRegexInt(text, r'^(\d+)\s+\+\s+\d+\s+in total')
         flagstatMapped = self._firstRegexInt(text, r'^(\d+)\s+\+\s+\d+\s+mapped\s+\(')
 
-        fastqObj = self.inputFastq.get()
-
-        if not fastqObj.isPaired() and statistics.get('totalReads', 0) == 0:
-            statistics['totalReads'] = flagstatTotal
-            statistics['mappedReads'] = flagstatMapped
-
-        totalReads = statistics.get('totalReads', 0)
-        mappedReads = statistics.get('mappedReads', 0)
-
-        if statistics.get('unmappedReads', 0) == 0:
-            statistics['unmappedReads'] = max(0, totalReads - mappedReads)
-
-        if not statistics.get('mappingRate', 0.0):
-            statistics['mappingRate'] = self._percentage(mappedReads, totalReads)
-
-        if not statistics.get('unmappedRate', 0.0):
-            statistics['unmappedRate'] = self._percentage(statistics['unmappedReads'], totalReads)
+        statistics['flagstatQcPassedRecords'] = flagstatTotal
+        statistics['flagstatQcPassedMappedRecords'] = flagstatMapped
 
         return statistics
 
@@ -1049,57 +1044,57 @@ class ProtRNASeqAlignment(EMProtocol):
     @staticmethod
     def _emptyStatistics():
         return {
-            'totalReads': 0,
-            'mappedReads': 0,
-            'uniquelyMappedReads': 0,
-            'multiMappedReads': 0,
-            'unmappedReads': 0,
-            'mappingRate': 0.0,
-            'uniqueMappingRate': 0.0,
-            'multiMappingRate': 0.0,
-            'unmappedRate': 0.0
+            'totalReads': None,
+            'mappedReads': None,
+            'uniquelyMappedReads': None,
+            'multiMappedReads': None,
+            'unmappedReads': None,
+            'mappingRate': None,
+            'uniqueMappingRate': None,
+            'multiMappingRate': None,
+            'unmappedRate': None
         }
 
     @staticmethod
     def _toInt(value):
         if value is None:
-            return 0
+            return None
 
         cleaned = str(value).replace(',', '').strip()
 
         try:
             return int(cleaned)
         except ValueError:
-            return 0
+            return None
 
     @staticmethod
     def _toPercent(value):
         if value is None:
-            return 0.0
+            return None
 
         cleaned = str(value).replace('%', '').strip()
 
         try:
             return float(cleaned)
         except ValueError:
-            return 0.0
+            return None
 
     @staticmethod
     def _percentage(numerator, denominator):
-        if not denominator:
-            return 0.0
+        if numerator is None or not denominator:
+            return None
 
         return round(100.0 * float(numerator) / float(denominator), 4)
 
     @staticmethod
     def _firstRegexInt(text, pattern):
         match = re.search(pattern, text, flags=re.MULTILINE)
-        return int(match.group(1)) if match else 0
+        return int(match.group(1)) if match else None
 
     @staticmethod
     def _firstRegexFloat(text, pattern):
         match = re.search(pattern, text, flags=re.MULTILINE)
-        return float(match.group(1)) if match else 0.0
+        return float(match.group(1)) if match else None
 
     # -------------------------------------------------------
     # Output
@@ -1189,8 +1184,14 @@ class ProtRNASeqAlignment(EMProtocol):
 
     @staticmethod
     def _writeJson(filePath, data):
-        with open(filePath, 'w') as outputFile:
-            json.dump(data, outputFile, indent=2, sort_keys=True)
+        temporary = filePath + '.tmp'
+        try:
+            with open(temporary, 'w') as outputFile:
+                json.dump(data, outputFile, indent=2, sort_keys=True)
+            os.replace(temporary, filePath)
+        finally:
+            if os.path.exists(temporary):
+                os.remove(temporary)
 
     @staticmethod
     def _readJson(filePath):
@@ -1242,6 +1243,14 @@ class ProtRNASeqAlignment(EMProtocol):
                 errors.append('Input FASTQ read {} is missing: {}'.format(number, path))
             elif os.path.getsize(path) == 0:
                 errors.append('Input FASTQ read {} is empty: {}'.format(number, path))
+            elif path.endswith('.gz'):
+                try:
+                    import gzip
+                    with gzip.open(path, 'rb') as handle:
+                        if not handle.read(1):
+                            errors.append('Input FASTQ read {} is empty: {}'.format(number, path))
+                except (OSError, EOFError) as error:
+                    errors.append('Cannot read input FASTQ read {}: {}'.format(number, error))
         if fastq.getFormat() != 'FASTQ' or not fastq.hasQuality():
             errors.append('Input must be FASTQ with quality scores.')
 
@@ -1363,14 +1372,19 @@ class ProtRNASeqAlignment(EMProtocol):
             'Reference: {}'.format(output.getReferenceName()),
             'Reference source: {}'.format(output.getReferenceSource()),
             'Output: {}'.format(output.getFileName()),
-            'Mapping rate: {:.2f}%'.format(output.getMappingRate()),
-            'Mapped reads: {}'.format(output.getMappedReads()),
-            'Unmapped reads: {}'.format(output.getUnmappedReads())
+            'Mapping rate: {}'.format('{:.2f}%'.format(output.getMappingRate()) if output.getMappingRate() is not None else 'unavailable'),
+            'Mapped {}: {}'.format('pairs' if self.inputFastq.get().isPaired() else 'reads', output.getMappedReads()),
+            'Unmapped {}: {}'.format('pairs' if self.inputFastq.get().isPaired() else 'reads', output.getUnmappedReads())
         ])
 
         if output.getAligner() == 'HISAT2' and self.inputFastq.get().isPaired():
-            summary.append('HISAT2 counts describe concordant pairs; unmapped includes pairs '
-                           'without a concordant alignment. See the log for the overall mate alignment rate.')
+            summary.append('HISAT2 mapped counts describe concordant pairs; the overall mate alignment rate is reported separately in the log.')
+            try:
+                stats = self._readJson(self._getAlignmentInfoFile()).get('statistics', {})
+                summary.append('HISAT2 overall mate alignment rate: {}'.format(
+                    '{}%'.format(stats['overallAlignmentRate']) if stats.get('overallAlignmentRate') is not None else 'unavailable'))
+            except (OSError, ValueError):
+                pass
 
         if output.hasReferenceGtf():
             summary.append('Annotation: {}'.format(output.getReferenceGtf()))
@@ -1387,12 +1401,10 @@ class ProtRNASeqAlignment(EMProtocol):
             (
                 'RNA-seq reads from sample "{}" were aligned against "{}" '
                 'using {}. The resulting alignment was coordinate-sorted '
-                'and indexed as a BAM file. The observed mapping rate was '
-                '{:.2f}%.'
+                'and indexed as a BAM file.'
             ).format(
                 output.getSampleName() or 'unnamed',
                 output.getReferenceName(),
-                output.getAligner(),
-                output.getMappingRate()
+                output.getAligner()
             )
         ]

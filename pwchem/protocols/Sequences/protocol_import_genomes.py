@@ -25,11 +25,14 @@
 # **************************************************************************
 
 import json
+import gzip
 import os
 import re
 import shlex
+import shutil
+import tempfile
+import zlib
 
-from pyworkflow.utils.path import copyFile
 from pyworkflow.protocol import params
 from pwem.protocols import EMProtocol
 
@@ -37,79 +40,16 @@ from pwchem import Plugin
 from pwchem.constants import RNASEQ_DIC
 from pwchem.objects import Genome, SetOfGenomes
 from pwchem.utils.utilsRNA import GATKPreparationMixin
+from .protocol_download_genomes import ProtDownloadGenomes
 
 
 class ProtImportGenomes(EMProtocol):
-    """Import local reference FASTA files and optional GTF annotations.
+    """Import local FASTA and optional GTF references into a SetOfGenomes.
 
-    Each configured entry creates a ``Genome`` in the output ``SetOfGenomes``.
-    Files are copied into the protocol extra directory, so subsequent protocols
-    do not depend on the original input paths. Source files and their indexes
-    are not modified. A samtools FASTA index is generated for each imported
-    reference; sequence dictionaries and aligner indexes are prepared by the
-    downstream protocols that require them.
-
-    Input parameters
-    ----------------
-    genomesData : str
-        JSON list configured through the genome-import wizard. At least one
-        entry is required. Each entry is an object with the following fields:
-
-        - ``fastaFile``: required path to an existing, non-empty, uncompressed
-          reference FASTA. Its first line must contain a non-empty FASTA header.
-        - ``gtfFile``: optional path to an existing, non-empty, uncompressed
-          GTF annotation. Omit it or use an empty value when no annotation is
-          available. GTF content and assembly compatibility are not validated.
-        - ``scientificName``: optional scientific name, such as ``Mus musculus``.
-        - ``assembly``: optional reference assembly, such as ``GRCm39``.
-        - ``release``: optional annotation release. Text or an integer release
-          is accepted and stored as text.
-
-        Relative input paths are resolved against the execution working
-        directory. Metadata values are trimmed; absent optional fields remain
-        unset. Additional fields are ignored. FASTA and GTF files compressed
-        with gzip or BGZF must be decompressed before import, because the
-        downstream RNA-seq protocols expect uncompressed reference files.
-
-    File names and indexing
-    -----------------------
-    Scientific name and assembly are used to form readable output filenames.
-    Spaces and path separators are replaced by underscores; empty names use
-    ``genome``. If several entries produce the same name, numeric suffixes
-    keep their files separate. Labels retain the supplied metadata.
-
-    An imported reference normally has a name such as
-    ``Mus_musculus_GRCm39_genome.fa``. FASTA extensions ``.fa``, ``.fasta`` and
-    ``.fna`` are retained; other input suffixes use ``.fa``. An annotation is
-    stored as ``Mus_musculus_GRCm39_annotation.gtf``. The FASTA index is stored
-    beside its reference with the additional ``.fai`` suffix.
-
-    The local FASTA index is regenerated after copying the reference, including
-    on a repeated execution. Existing source indexes are not reused. The
-    generated index must be non-empty and have valid sequence names, lengths,
-    line widths and offsets within the copied FASTA. These checks do not
-    validate every reference base or establish biological reference identity.
-
-    Output
-    ------
-    referenceGenomes : SetOfGenomes
-        Imported references in configuration order. Each ``Genome`` stores
-        its local FASTA path, optional GTF path, scientific name, assembly,
-        release and the source ``Imported``. Entries with identical metadata
-        remain separate objects with distinct file paths.
-
-    Validation and requirements
-    ---------------------------
-    The protocol checks the JSON structure, supported field types, file
-    existence, non-empty contents and the FASTA header before copying files.
-    Invalid configurations are reported before a result is published. FASTA
-    sequence parsing and indexing are performed by samtools; annotation format
-    and compatibility with the FASTA remain the user's responsibility.
-
-    samtools must be available in the RNA-seq environment configured by the
-    plugin. The protocol directory must be writable and have enough space for
-    copies of all references and annotations. Input directories require only
-    read access; original files can be removed after a successful import.
+    Inputs are copied or decompressed into the project, validated, and indexed
+    with samtools faidx. Original files are preserved. Contig compatibility
+    does not establish biological identity of the assembly. Aligner indexes
+    and sequence dictionaries are created by downstream protocols.
     """
 
 
@@ -145,7 +85,7 @@ class ProtImportGenomes(EMProtocol):
     def _normalizeGenomeEntry(cls, entry, index):
         if not isinstance(entry, dict):
             raise ValueError('Genome {} must be a JSON object.'.format(index))
-        fields = ('scientificName', 'assembly', 'release', 'fastaFile', 'gtfFile')
+        fields = ('scientificName', 'assembly', 'assemblyAccession', 'release', 'annotationRelease', 'fastaFile', 'gtfFile')
         return {field: cls._normalizeGenomeValue(entry.get(field), field, index) for field in fields}
 
     @staticmethod
@@ -174,26 +114,56 @@ class ProtImportGenomes(EMProtocol):
             if genomeData[field]:
                 setter(genomeData[field])
         genome.setSource('Imported')
+        genome.setAssemblyAccession(genomeData.get('assemblyAccession') or None)
+        genome.setAnnotationRelease(genomeData.get('annotationRelease') or genomeData.get('release') or None)
 
         fastaFile = genomeData['fastaFile']
-        extension = os.path.splitext(fastaFile)[1]
+        extension = os.path.splitext(fastaFile[:-3] if fastaFile.lower().endswith('.gz') else fastaFile)[1]
         if extension.lower() not in ('.fa', '.fasta', '.fna'):
             extension = '.fa'
         importedFasta = self._getExtraPath(safeName + '_genome' + extension)
-        copyFile(fastaFile, importedFasta)
-        self._createFastaIndex(importedFasta)
+        importedGtf = self._getExtraPath(safeName + '_annotation.gtf') if genomeData['gtfFile'] else None
+        with tempfile.TemporaryDirectory(prefix='genome_import_', dir=self._getExtraPath()) as stage:
+            stagedFasta = os.path.join(stage, os.path.basename(importedFasta))
+            stagedGtf = os.path.join(stage, os.path.basename(importedGtf)) if importedGtf else None
+            self._copyInput(fastaFile, stagedFasta)
+            if stagedGtf:
+                self._copyInput(genomeData['gtfFile'], stagedGtf)
+            info = ProtDownloadGenomes._validateGenomeFiles(stagedFasta, stagedGtf)
+            self._createFastaIndex(stagedFasta)
+            index = GATKPreparationMixin.readFastaIndex(stagedFasta + '.fai')
+            if len(index) != info['sequenceCount'] or sum(index.values()) != info['genomeLength']:
+                raise RuntimeError('FASTA index does not match the validated sequence count and length.')
+            os.replace(stagedFasta, importedFasta)
+            os.replace(stagedFasta + '.fai', importedFasta + '.fai')
+            if stagedGtf:
+                os.replace(stagedGtf, importedGtf)
         genome.setFastaFile(importedFasta)
-
-        if genomeData['gtfFile']:
-            importedGtf = self._getExtraPath(safeName + '_annotation.gtf')
-            copyFile(genomeData['gtfFile'], importedGtf)
+        if importedGtf:
             genome.setGtfFile(importedGtf)
+        genome.setSequenceCount(info['sequenceCount'])
+        genome.setGenomeLength(info['genomeLength'])
+        genome.setFastaChecksum(info['fastaChecksum'])
+        genome.setGtfChecksum(info.get('gtfChecksum'))
+        genome.setAnnotationStatus('validated' if importedGtf else 'not provided')
+        genome.setValidationStatus(info['validationStatus'])
 
         label = genomeData['scientificName'] or 'Genome'
         if genomeData['assembly']:
             label += ' ({})'.format(genomeData['assembly'])
         genome.setObjLabel(label)
         return genome
+
+    @staticmethod
+    def _copyInput(source, target):
+        with open(source, 'rb') as raw:
+            compressed = raw.read(2) == b'\x1f\x8b'
+        opener = gzip.open if compressed else open
+        try:
+            with opener(source, 'rb') as inp, open(target, 'wb') as out:
+                shutil.copyfileobj(inp, out, length=1024 * 1024)
+        except (OSError, EOFError, zlib.error) as error:
+            raise RuntimeError('Unable to copy or decompress {}: {}'.format(source, error)) from error
 
     def createOutputStep(self):
         try:
@@ -259,8 +229,8 @@ class ProtImportGenomes(EMProtocol):
     def _validateGenomeHeader(path, prefix, isFasta):
         with open(path, 'rb') as handle:
             signature = handle.read(2)
-            if signature == b'\x1f\x8b' or path.lower().endswith('.gz'):
-                return ['{} must be uncompressed: {}'.format(prefix, path)]
+            if signature == b'\x1f\x8b':
+                return []  # Full gzip integrity is checked during import.
             if isFasta:
                 handle.seek(0)
                 header = handle.readline().rstrip(b'\r\n')
@@ -273,3 +243,23 @@ class ProtImportGenomes(EMProtocol):
             return self._validateFiles(self._getGenomesData())
         except ValueError as error:
             return [str(error)]
+
+    def _summary(self):
+        if not hasattr(self, 'referenceGenomes'):
+            return ['No genomes imported.']
+        summary = ['Imported genomes: {}'.format(self.referenceGenomes.getSize())]
+        for genome in self.referenceGenomes:
+            summary.append('{}; assembly: {}; annotation release: {}; sequences: {}; bases: {}; GTF: {}; index: {}; validation: {}'.format(
+                genome.getScientificName() or 'unknown', genome.getAssembly() or 'unknown',
+                genome.getAnnotationRelease() or 'unknown', genome.getSequenceCount(), genome.getGenomeLength(),
+                'available' if genome.hasGtfFile() else 'not provided',
+                'available' if os.path.isfile(genome.getFastaFile() + '.fai') else 'missing',
+                genome.getValidationStatus() or 'not checked'))
+        summary.append('Matching contig names and lengths do not establish biological assembly identity.')
+        return summary
+
+    def _methods(self):
+        if not hasattr(self, 'referenceGenomes'):
+            return []
+        return ['Local references and supplied annotations were copied into the project, '
+                'validated and indexed with samtools faidx; compressed inputs were decompressed.']
