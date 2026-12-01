@@ -26,7 +26,7 @@
 # *
 # **************************************************************************
 
-import os, requests, glob, re, json, gzip, sys
+import os, requests, glob, re, json, gzip, sys, csv, shutil
 from html.parser import HTMLParser
 from urllib.parse import urljoin
 import random as rd
@@ -44,6 +44,9 @@ from pwchem.protocols.VirtualDrugScreening.protocol_import_molecules_library imp
 
 RDKIT, OPENBABEL = 0, 1
 DEFAULT_FORMAT = 'sdf'
+
+NO_PROT, ONE_PROT, PROT_COLUMN = 0, 1, 2
+CSV_MAX_ERRORS = 10
 
 libraries = ['ECBL', 'ZINC', 'PubChem']
 ECBL, ZINC, PUBCHEM = 0, 1, 2
@@ -153,6 +156,24 @@ def gunzipFile(gzFile, remove=True):
     os.remove(gzFile)
   return sdfFile
 
+def readCsvRows(csvFile):
+  '''Header and rows (as dictionaries) of a comma separated table'''
+  with open(csvFile, newline='', encoding='utf-8-sig') as f:
+    reader = csv.DictReader(f)
+    rows = [{k.strip(): (v or '').strip() for k, v in row.items() if k} for row in reader]
+    header = [h.strip() for h in reader.fieldnames or []]
+  return header, rows
+
+def absPath(path):
+  return os.path.abspath(os.path.expanduser(path)) if path else None
+
+def isNumber(value):
+  try:
+    float(value)
+    return True
+  except ValueError:
+    return False
+
 class ProtChemImportSmallMolecules(ProtChemImportMoleculesLibrary):
   """
   AI Generated:
@@ -165,6 +186,7 @@ class ProtChemImportSmallMolecules(ProtChemImportMoleculesLibrary):
     - ZINC subsets, tranches, and SMILES-based reconstruction
     - PubChem chunk sampling with reproducibility via seed
     - Local file import (single or multi-molecule files)
+    - CSV table import (SMILES or structure files, with an optional associated protein and extra attributes)
     - Multiple chemistry backends (RDKit or OpenBabel)
     - Optional 3D structure generation and optimization
 
@@ -319,11 +341,48 @@ class ProtChemImportSmallMolecules(ProtChemImportMoleculesLibrary):
                    label='Seed for random sampling: ', condition=f'defLibraries and choicesLibraries == {PUBCHEM}',
                    help='The desired number of molecules will be sampled from the PubChem database using this seed')
 
-    group = form.addGroup('Local files', condition='not defLibraries')
-    group.addParam('singleFiles', params.BooleanParam, default=True, condition='not defLibraries',
+    form.addParam('fromCsv', params.BooleanParam, default=False, condition='not defLibraries',
+                  label='Import from a CSV table: ',
+                  help='Import the molecules listed in a column of a CSV table, which can also give the protein '
+                       'associated to them and any other property.')
+    csvCond = 'not defLibraries and fromCsv'
+    group = form.addGroup('CSV table', condition=csvCond)
+    group.addParam('csvFile', params.PathParam, condition=csvCond, label='CSV file: ',
+                   help='Comma separated table with one molecule per row.')
+    group.addParam('molColumn', params.StringParam, default='', condition=csvCond, label='Molecule column: ',
+                   help='Column defining the molecules. Each cell is either a SMILES or the path to a structure '
+                        'file (%s): it is told by the extension.\n\n'
+                        'Empty, it is "smallMoleculeFile", or "poseFile" when a protein is associated to the '
+                        'molecules. Use the wizard to choose among the columns of the CSV.' %
+                        ', '.join(self.supportedExt))
+    group.addParam('nameColumn', params.StringParam, default='molName', condition=csvCond,
+                   label='Name column: ',
+                   help='Column with the name of each molecule. If the default "molName" is not in the table (or '
+                        'a cell is empty) the name is taken from the file, or numbered from the CSV name.\n\n'
+                        'Repeated names get a suffix: name, name_1, name_2...')
+    group.addParam('protSource', params.EnumParam, default=NO_PROT, condition=csvCond,
+                   choices=['No protein', 'One protein for all', 'Column with a protein per molecule'],
+                   label='Target protein: ',
+                   help='Protein the molecules were docked into. Giving one means the molecules are DOCKED POSES, '
+                        'so they must be coordinates files (a SMILES gives an error).')
+    group.addParam('protFile', params.PathParam, condition=f'{csvCond} and protSource == {ONE_PROT}',
+                   label='Protein file: ', help='Protein target (pdb, cif, pdbqt...) associated to all the molecules.')
+    group.addParam('protColumn', params.StringParam, default='proteinFile',
+                   condition=f'{csvCond} and protSource == {PROT_COLUMN}', label='Protein column: ',
+                   help='Column with the protein file (pdb, cif, pdbqt...) of each molecule.')
+    group.addParam('importAttrs', params.BooleanParam, default=False, condition=csvCond,
+                   label='Import other columns as attributes: ',
+                   help='Add columns of the table to each molecule as attributes (such as an affinity).')
+    group.addParam('attrColumns', params.StringParam, default='', condition=f'{csvCond} and importAttrs',
+                   label='Scores columns to import: ',
+                   help='Comma separated columns to import as attributes. Use the wizard to select one or more '
+                        'among the columns of the CSV.\n\nColumns whose values are all numbers are stored as numbers.')
+
+    group = form.addGroup('Local files', condition='not defLibraries and not fromCsv')
+    group.addParam('singleFiles', params.BooleanParam, default=True, condition='not defLibraries and not fromCsv',
                    label='Each file is a molecule: ',
                    help='Whether to import each molecule from a file or all molecules stored in a single file')
-    group.addParam('filesPath', params.PathParam, condition='singleFiles and not defLibraries',
+    group.addParam('filesPath', params.PathParam, condition='singleFiles and not defLibraries and not fromCsv',
                    label="Files directory: ",
                    help="Directory with the files you want to import.\n\n"
                         "The path can also contain wildcards to select"
@@ -338,7 +397,7 @@ class ProtChemImportSmallMolecules(ProtChemImportMoleculesLibrary):
                         "file ID\n\n"
                         "NOTE: wildcard characters ('*', '?', '#') "
                         "cannot appear in the actual path.)")
-    group.addParam('filesPattern', params.StringParam, condition='singleFiles and not defLibraries',
+    group.addParam('filesPattern', params.StringParam, condition='singleFiles and not defLibraries and not fromCsv',
                    label='Pattern: ', default="*",
                    help="Pattern of the files to be imported.\n\n"
                         "The pattern can contain standard wildcards such as\n"
@@ -350,7 +409,7 @@ class ProtChemImportSmallMolecules(ProtChemImportMoleculesLibrary):
                         "You may create small molecules from Smiles (.smi), Tripos Mol2 (.mol2), "
                         "SDF (.sdf), Maestro (.mae, .maegz), or PDB blocks (.pdb)")
 
-    group.addParam('filePath', params.PathParam, condition='not singleFiles and not defLibraries',
+    group.addParam('filePath', params.PathParam, condition='not singleFiles and not defLibraries and not fromCsv',
                    label='File: ', help='Allowed formats: \n '
                                       ' - SMILES ("SMILES ID" per line, tab separated) \n'
                                       ' - Mol2 (Multiple mol2 file) \n'
@@ -361,11 +420,12 @@ class ProtChemImportSmallMolecules(ProtChemImportMoleculesLibrary):
                    choices=['RDKit', 'OpenBabel'],
                    help='Whether to manage the structure (parse and optimize if needed) using RDKit or OpenBabel')
     group.addParam('make3d', params.BooleanParam, default=False, label='Optimize 3D structure: ',
-                   help='Optimize 3D structure of the molecules using manager. '
+                   help='Optimize 3D structure of the molecules using manager. Not applied to docked poses '
+                        '(CSV with an associated protein), whose coordinates are kept. '
                         'It is automatically done for smi, and very recommendable for 2D structures.\n'
                         'ECBL provide 2D structures.\nZINC provide 3D structures, so this would not be needed')
     group.addParam('nameKey', params.StringParam, default='', label='Molecule name key: ',
-                   condition='not singleFiles', expertLevel=params.LEVEL_ADVANCED,
+                   condition='not singleFiles and not fromCsv', expertLevel=params.LEVEL_ADVANCED,
                    help='Key of the section in the file that defines the name of the molecule. If present,'
                         'it will be used to name molecules')
 
@@ -373,10 +433,15 @@ class ProtChemImportSmallMolecules(ProtChemImportMoleculesLibrary):
 
   # --------------------------- INSERT steps functions --------------------
   def _insertAllSteps(self):
+    if self.isCsv():
+      self._insertFunctionStep(self.importCsvStep)
+      self._insertFunctionStep(self.createOutputStep)
+      return
+
     if self.defLibraries:
-      self._insertFunctionStep('downloadStep')
-    self._insertFunctionStep('formatStep')
-    self._insertFunctionStep('createOutputStep')
+      self._insertFunctionStep(self.downloadStep)
+    self._insertFunctionStep(self.formatStep)
+    self._insertFunctionStep(self.createOutputStep)
 
   def downloadStep(self):
     oDir = self._getTmpPath()
@@ -427,6 +492,9 @@ class ProtChemImportSmallMolecules(ProtChemImportMoleculesLibrary):
     performBatchThreading(self.formatMolecule, fnSmalls, nt, cloneItem=False, **kwargs)
 
   def createOutputStep(self):
+    if self.isCsv():
+      return self.createCsvOutput()
+
     zincDic = {}
     if self.defLibraries.get() and self.choicesLibraries.get() == ZINC and self.fromTranches.get():
       zincDic = self.getOutZincDic()
@@ -566,7 +634,135 @@ class ProtChemImportSmallMolecules(ProtChemImportMoleculesLibrary):
   def isLocalSingleFiles(self):
     '''Whether it is local multiple files (each a single molecule)
     '''
-    return not self.defLibraries and self.singleFiles
+    return not self.defLibraries and not self.fromCsv.get() and self.singleFiles
+
+  ################# CSV IMPORT #####################
+
+  def isCsv(self):
+    return not self.defLibraries.get() and self.fromCsv.get()
+
+  def getCsvColumns(self):
+    '''Columns of the csv, for the wizards'''
+    try:
+      return readCsvRows(self.csvFile.get())[0]
+    except OSError:
+      return []
+
+  def getCsvPlan(self):
+    '''([{name, smiles, file, protein, attrs}], errors): what to import from each row of the csv. A cell is a
+    structure file or else a SMILES depending on its extension. Repeated names get a suffix: name, name_1...'''
+    header, rows = readCsvRows(self.csvFile.get())
+    protSource = self.protSource.get()
+    molCol = self.molColumn.get().strip() or ('smallMoleculeFile' if protSource == NO_PROT else 'poseFile')
+    nameCol, protCol = self.nameColumn.get().strip() or 'molName', self.protColumn.get().strip()
+    attrCols = [c.strip() for c in self.attrColumns.get().split(',') if c.strip()] if self.importAttrs.get() else []
+
+    wanted = [molCol] + attrCols
+    if protSource == PROT_COLUMN:
+      wanted.append(protCol)
+    if nameCol != 'molName':
+      wanted.append(nameCol)
+    errors = [f'Column "{c}" not found in the csv. Columns found: {", ".join(header)}' for c in wanted
+              if c not in header]
+    if self.importAttrs.get() and not attrCols:
+      errors.append('Select the columns to import as attributes, or deactivate the option')
+    if protSource == ONE_PROT and not os.path.isfile(absPath(self.protFile.get()) or ''):
+      errors.append(f'Protein file not found: {self.protFile.get()}')
+    if errors:
+      return [], errors
+
+    plan, used = [], set()
+    for i, row in enumerate(rows, 1):
+      value = row[molCol]
+      isFile = os.path.splitext(value)[1][1:].lower() in self.supportedExt
+      protein = {ONE_PROT: self.protFile.get(), PROT_COLUMN: row.get(protCol)}.get(protSource)
+
+      if protSource != NO_PROT and not isFile:
+        errors.append(f'Row {i}: "{value}" is not a structure file, and molecules with an associated protein are '
+                      f'docked poses, which need coordinates')
+      if not value:
+        errors.append(f'Row {i}: empty "{molCol}" cell')
+      if protSource == PROT_COLUMN and not protein:
+        errors.append(f'Row {i}: empty "{protCol}" cell')
+      errors += [f'Row {i}: file not found: {path}' for path in (value if isFile else None, protein)
+                 if path and not os.path.isfile(absPath(path))]
+
+      base = os.path.splitext(os.path.basename(value))[0] if isFile else f'{getBaseName(self.csvFile.get())}_{i}'
+      name = re.sub(r'[\s/]+', '_', row.get(nameCol, '')) or base
+      newName, n = name, 0
+      while newName in used:
+        n += 1
+        newName = f'{name}_{n}'
+      used.add(newName)
+
+      plan.append({'name': newName, 'smiles': None if isFile else value, 'file': absPath(value if isFile else None),
+                   'protein': absPath(protein), 'attrs': {c: row[c] for c in attrCols}})
+    return plan, errors
+
+  def getCsvProteins(self, plan):
+    '''{protein file: where it is copied}, each distinct protein once'''
+    return {p: os.path.join(os.path.abspath(self._getExtraPath('proteins')), f'{i}_{os.path.basename(p)}')
+            for i, p in enumerate(sorted({e['protein'] for e in plan if e['protein']}))}
+
+  def importCsvStep(self):
+    plan, _ = self.getCsvPlan()
+    docked = self.protSource.get() != NO_PROT
+    outDir, stageDir = os.path.abspath(self._getExtraPath()), os.path.abspath(self._getTmpPath('csvMols'))
+    os.makedirs(stageDir, exist_ok=True)
+
+    for protein, dest in self.getCsvProteins(plan).items():
+      os.makedirs(os.path.dirname(dest), exist_ok=True)
+      shutil.copyfile(protein, dest)
+
+    # Docked poses are kept as they are, the rest are formatted: SMILES get their structure, files are converted
+    staged = []
+    for entry in plan:
+      if entry['smiles']:
+        stFile = os.path.join(stageDir, f'{entry["name"]}.smi')
+        with open(stFile, 'w') as f:
+          f.write(f'{entry["smiles"]} {entry["name"]}\n')
+      else:
+        stFile = os.path.join(outDir if docked else stageDir, entry['name'] + os.path.splitext(entry['file'])[1])
+        shutil.copyfile(entry['file'], stFile)
+      if not docked:
+        staged.append(stFile)
+
+    if staged:
+      kwargs = {'make3d': self.make3d.get(), 'nameKey': False, 'outDir': outDir, 'setOutName': True,
+                'multiInput': False, 'dirPerFile': False}
+      performBatchThreading(self.formatMolecule, staged, max(self.numberOfThreads.get() - 1, 1),
+                            cloneItem=False, **kwargs)
+
+  def createCsvOutput(self):
+    plan, _ = self.getCsvPlan()
+    docked, protSource, proteins = self.protSource.get() != NO_PROT, self.protSource.get(), self.getCsvProteins(plan)
+    outFiles = {os.path.splitext(f)[0]: self._getExtraPath(f) for f in os.listdir(self._getExtraPath())
+                if os.path.isfile(self._getExtraPath(f))}
+    numeric = {c: all(isNumber(e['attrs'][c]) for e in plan if e['attrs'][c]) for c in (plan[0]['attrs'] if plan else [])}
+
+    outputSmallMolecules = SetOfSmallMolecules().create(outputPath=self._getPath(), suffix='SmallMols')
+    for entry in plan:
+      if entry['name'] not in outFiles:
+        print(f'Molecule {entry["name"]} could not be created, it is skipped')
+        continue
+
+      smallMolecule = SmallMolecule(smallMolFilename=outFiles[entry['name']], molName=entry['name'])
+      if docked:
+        smallMolecule.setPoseFile(outFiles[entry['name']])
+      if protSource == PROT_COLUMN:
+        smallMolecule.setProteinFile(os.path.relpath(proteins[entry['protein']]))
+      for col, value in entry['attrs'].items():
+        attr = pwobj.Float() if numeric[col] else pwobj.String()
+        attr.set(float(value) if value and numeric[col] else value or None)
+        setattr(smallMolecule, re.sub(r'\W+', '_', col), attr)
+      outputSmallMolecules.append(smallMolecule)
+
+    if docked and plan:
+      outputSmallMolecules.setDocked()
+      # The set needs a protein too (viewers and other protocols read it): the only one, or the first of the molecules
+      outputSmallMolecules.setProteinFile(os.path.relpath(proteins[next(e['protein'] for e in plan)]))
+    outputSmallMolecules.updateMolClass()
+    self._defineOutputs(outputSmallMolecules=outputSmallMolecules)
 
   def getNameKey(self):
     nameKey = None
@@ -596,6 +792,12 @@ class ProtChemImportSmallMolecules(ProtChemImportMoleculesLibrary):
 
   def _validate(self):
     errors = []
+    if self.isCsv():
+      if not os.path.isfile(self.csvFile.get() or ''):
+        return [f'CSV file not found: {self.csvFile.get()}']
+      errors = self.getCsvPlan()[1]
+      return errors[:CSV_MAX_ERRORS] + [f'... and {len(errors) - CSV_MAX_ERRORS} more'] * (len(errors) > CSV_MAX_ERRORS)
+
     if not self.defLibraries:
       if not self.singleFiles.get():
         ext = os.path.splitext(self.filePath.get())[1][1:]

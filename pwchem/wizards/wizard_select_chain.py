@@ -731,6 +731,12 @@ SelectElementWizard().addTarget(protocol=ProtocolPoseBusters,
                                inputs=['getColumns'],
                                outputs=['filterCol'])
 
+for csvParam in ['molColumn', 'nameColumn', 'protColumn']:
+  SelectElementWizard().addTarget(protocol=ProtChemImportSmallMolecules,
+                                 targets=[csvParam],
+                                 inputs=['getCsvColumns'],
+                                 outputs=[csvParam])
+
 
 class SelectElementMultiPointWizard(SelectElementWizard):
   """Lists the items in a SetOfX selected from a multipointer"""
@@ -821,6 +827,11 @@ class SelectMultiElementWizard(SelectElementWizard):
     dlg = self.displayDialog(form, inputParam)
     values = [val.get().strip() for val in dlg.values]
     form.setVar(outputParam[0], ', '.join(values))
+
+SelectMultiElementWizard().addTarget(protocol=ProtChemImportSmallMolecules,
+                                    targets=['attrColumns'],
+                                    inputs=['getCsvColumns'],
+                                    outputs=['attrColumns'])
 
 class SelectMultiSeqWizard(SelectMultiElementWizard):
   """Lists the items in a SetOfSequences and choose several"""
