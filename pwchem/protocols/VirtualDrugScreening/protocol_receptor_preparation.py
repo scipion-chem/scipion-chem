@@ -134,7 +134,7 @@ Notes
 """
     _label = 'target preparation'
     _program = ""
-    def defineCleanParams(self, form, w=True, h=True, hk=True, c=True):
+    def defineCleanParams(self, form, w=True, h=True, hk=True, c=True, a=False, r=False):
       cGroup = form.addGroup('Clean Structure File')
       if w:
           cGroup.addParam("waters", params.BooleanParam,
@@ -156,6 +156,16 @@ Notes
           cGroup.addParam("chain_name", params.StringParam,
                          label="Keep chains: ", important=True, condition="rchains==True",
                          help="Select the chain(s) you want to keep in the structure")
+      if a:
+          cGroup.addParam("remAltloc", params.BooleanParam,
+                         label='Remove alternate locations: ', default=False, expertLevel=params.LEVEL_ADVANCED,
+                         help='Keep a single conformation (altloc A) of the atoms with alternate locations, '
+                              'removing side-chain duplications present in some high-resolution structures')
+      if r:
+          cGroup.addParam("renumber", params.BooleanParam,
+                         label='Renumber residues from 1: ', default=False, expertLevel=params.LEVEL_ADVANCED,
+                         help='Renumber the residues of each chain starting at 1 and remove insertion codes. '
+                              'The numbering will no longer match the original structure')
       return cGroup
 
     def _defineParams(self, form):
@@ -182,7 +192,7 @@ Notes
                         help='Perform extra cleaning round after PDBFixer has been used. Sometimes, PDBFixer will '
                              'point out some HETATMS that were originally labeled as ATOM.')
 
-        self.defineCleanParams(form)
+        self.defineCleanParams(form, a=True, r=True)
 
     def _insertAllSteps(self):
         if self.usePDBFixer.get():
@@ -219,7 +229,8 @@ Notes
         else:
             inFile = os.path.abspath(self.inputAtomStruct.get().getFileName())
         cleanFile = self.getCleanedFile()
-        cleanPDB(inFile, cleanFile, self.waters.get(), self.HETATM.get(), chainModelIds, het2keep, singleModel=0)
+        cleanPDB(inFile, cleanFile, self.waters.get(), self.HETATM.get(), chainModelIds, het2keep, singleModel=0,
+                 remAltloc=self.remAltloc.get(), renumber=self.renumber.get())
 
     def createOutputStep(self):
         fnIn = self.getCleanedFile()
