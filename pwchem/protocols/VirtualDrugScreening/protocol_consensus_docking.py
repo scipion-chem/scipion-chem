@@ -56,6 +56,9 @@ STAT_ATTRS = ['consensusMethods', 'consensusPoses', 'consensusScore', 'clusterRM
 # Outlier rejection of the receptor superposition (fitAtoms), as in PyMOL align.
 FIT_CYCLES, FIT_CUTOFF = 5, 2.0
 
+# Residues two chains must have aligned to be paired in the receptor superposition
+MIN_ALIGNED = 3
+
 class ProtocolConsensusDocking(EMProtocol):
     """
     AI Generated:
@@ -480,30 +483,35 @@ class ProtocolConsensusDocking(EMProtocol):
         return sup.rotran, sup.rms, len(refAtoms)
 
     def pairCAs(self, refChains, movChains):
-        '''Pair the CA atoms of two structures chain by chain, aligning the residue sequences of each pair of
-        chains. Residue numbering is not used, and models with a different number of residues (tags, missing
-        loops, other construct boundaries) are paired residue to residue: only the aligned positions are kept'''
-        chainPairs = [(cId, cId) for cId in refChains if cId in movChains]
-        if not chainPairs:
-            chainPairs = list(zip(refChains.keys(), movChains.keys()))
+        '''Pair the CA atoms of two structures residue to residue. Chains are matched by the similarity of their
+        sequences, not by their id (models often name the chains in another order than the reference), and
+        the residues of each pair of chains by aligning them, so residue numbering is not used and constructs
+        with different tags, missing loops or ends can be paired. Only the aligned positions are kept'''
+        alignments = sorted(((self.alignSequences(refAtoms, movAtoms), refId, movId)
+                             for refId, refAtoms in refChains.items() for movId, movAtoms in movChains.items()),
+                            key=lambda x: -x[0].score)
 
-        refCAs, movCAs = [], []
-        for refId, movId in chainPairs:
-            refAtoms, movAtoms = refChains[refId], movChains[movId]
-            for refBlock, movBlock in zip(*self.alignSequences(refAtoms, movAtoms)):
-                refCAs += refAtoms[refBlock[0]:refBlock[1]]
-                movCAs += movAtoms[movBlock[0]:movBlock[1]]
+        refCAs, movCAs, usedRef, usedMov = [], [], set(), set()
+        for alignment, refId, movId in alignments:
+            nAligned = sum(end - start for start, end in alignment.aligned[0]) if len(alignment.aligned[0]) else 0
+            if refId in usedRef or movId in usedMov or nAligned < MIN_ALIGNED:
+                continue
+
+            usedRef.add(refId), usedMov.add(movId)
+            for refBlock, movBlock in zip(*alignment.aligned):
+                refCAs += refChains[refId][refBlock[0]:refBlock[1]]
+                movCAs += movChains[movId][movBlock[0]:movBlock[1]]
         return refCAs, movCAs
 
     @staticmethod
     def alignSequences(refAtoms, movAtoms):
-        '''Aligned blocks of the sequences of two lists of CA atoms: ([ref (start, end)], [mov (start, end)])'''
+        '''Best alignment of the sequences of two lists of CA atoms'''
         aligner = PairwiseAligner(mode='global', match_score=2, mismatch_score=-1, open_gap_score=-5,
                                   extend_gap_score=-0.5)
         aligner.end_gap_score = 0  # structures of different constructs differ at the ends
         refSeq, movSeq = [''.join(seq1(atom.get_parent().get_resname()) for atom in atoms)
                           for atoms in (refAtoms, movAtoms)]
-        return aligner.align(refSeq, movSeq)[0].aligned
+        return aligner.align(refSeq, movSeq)[0]
 
     def getRefSetId(self):
         """Return the index of the input set whose name matches refSet"""
