@@ -257,23 +257,23 @@ class ProtocolConsensusDocking(EMProtocol):
         self._insertFunctionStep(self.createOutputStep, prerequisites=[conStep])
 
     def convertInputStep(self):
-        allMols = self.getAllInputMols()
         outDir = self.getInputMolsDir()
         os.mkdir(outDir)
 
         tmpDirPdb, tmpDirMae = (os.path.abspath(self._getTmpPath('pdbFiles')),
                                 os.path.abspath(self._getTmpPath('maeFiles')))
         os.mkdir(tmpDirPdb), os.mkdir(tmpDirMae)
-        for mol in allMols:
-            molFile = os.path.abspath(mol.getPoseFile())
-            _, ext = os.path.splitext(molFile)
-            if ext in ('.pdbqt', '.pdb'):
-                iDir = tmpDirPdb
-            elif ext in ('.mae', '.maegz'):
-                iDir = tmpDirMae
-            else:
-                iDir = outDir
-            shutil.copy(molFile, os.path.join(iDir, mol.getUniqueName() + ext))
+        for setId, molSet in enumerate(self.inputMoleculesSets):
+            for mol in molSet.get():
+                molFile = os.path.abspath(mol.getPoseFile())
+                _, ext = os.path.splitext(molFile)
+                if ext in ('.pdbqt', '.pdb'):
+                    iDir = tmpDirPdb
+                elif ext in ('.mae', '.maegz'):
+                    iDir = tmpDirMae
+                else:
+                    iDir = outDir
+                shutil.copy(molFile, os.path.join(iDir, self.getMolKey(setId, mol) + ext))
         self.convertPDBFiles(tmpDirPdb, outDir)
         self.convertMAEFiles(tmpDirMae, outDir)
 
@@ -351,6 +351,11 @@ class ProtocolConsensusDocking(EMProtocol):
             if not pSet.isDocked():
                 validations.append('Sets of input molecules must be docked first.\n'
                                 'Set: {} has not been docked'.format(pSet))
+            uNames = [mol.getUniqueName() for mol in pSet]
+            repeated = sorted({n for n in uNames if uNames.count(n) > 1})
+            if repeated:
+                validations.append(f'Molecules of the same input set must have different names. In set {pSet}, '
+                                   f'repeated: {", ".join(repeated[:5])}{"..." * (len(repeated) > 5)}')
 
         if self.repMode.get() == 1 and (not self.repAttr.get() or not self.repAttr.get().strip()):
             validations.append('You must specify an attribute to choose a ligand representative of the generated '
@@ -383,22 +388,34 @@ class ProtocolConsensusDocking(EMProtocol):
     def getInputMolsDir(self):
         return os.path.abspath(self._getExtraPath('inputMolecules'))
 
+    @staticmethod
+    def getMolKey(setId, mol):
+        '''Name of a molecule in this protocol: its unique name with the input set it comes from, so molecules
+        named the same in different sets (such as the ones imported from a csv) do not overwrite each other'''
+        return f'set{setId + 1}_{mol.getUniqueName()}'
+
+    @staticmethod
+    def getConvMolKey(mol):
+        '''Key of a molecule whose pose is one of the converted files (clusters and representatives)'''
+        return getBaseName(mol.getPoseFile())
+
     def restoreOriginalFiles(self, mol, origDic, recDic):
         '''Point a representative back at the files of the protocol that generated it: its pose as it
         was written and its own receptor, which are already in the same frame.'''
-        posFile = origDic.get(mol.getUniqueName())
+        molKey = self.getConvMolKey(mol)
+        posFile = origDic.get(molKey)
         if posFile:
             mol.setPoseFile(self.getRelPath(posFile))
 
-        recFile = recDic.get(mol.getUniqueName())
+        recFile = recDic.get(molKey)
         if recFile:
             mol.setProteinFile(self.getRelPath(recFile))
         return mol
 
     def buildOrigPoseDic(self):
-        '''{uniqueName: pose file as the input protocol wrote it}'''
-        return {mol.getUniqueName(): mol.getPoseFile()
-                for molSet in self.inputMoleculesSets for mol in molSet.get()}
+        '''{molecule key: pose file as the input protocol wrote it}'''
+        return {self.getMolKey(setId, mol): mol.getPoseFile()
+                for setId, molSet in enumerate(self.inputMoleculesSets) for mol in molSet.get()}
 
     def getRelPath(self, filePath):
         '''Path relative to the project, so that the output does not depend on where it is stored'''
@@ -593,7 +610,7 @@ class ProtocolConsensusDocking(EMProtocol):
         dic = {}
         for i, pSet in enumerate(self.inputMoleculesSets):
             for mol in pSet.get():
-                dic[mol.getUniqueName()] = i
+                dic[self.getMolKey(i, mol)] = i
         return dic
 
     def buildPosesPerSetMol(self):
@@ -607,14 +624,14 @@ class ProtocolConsensusDocking(EMProtocol):
         return dic
 
     def buildReceptorDic(self):
-        '''{uniqueName: receptor file}. The receptor of a pose is its own protein file if it has one
+        '''{molecule key: receptor file}. The receptor of a pose is its own protein file if it has one
         (every co-folding model predicts its own structure), else the one of its input set'''
         recDic = {}
-        for molSet in self.inputMoleculesSets:
+        for setId, molSet in enumerate(self.inputMoleculesSets):
             molSet = molSet.get()
             setRec = molSet.getProteinFile()
             for mol in molSet:
-                recDic[mol.getUniqueName()] = mol.getProteinFile() or setRec
+                recDic[self.getMolKey(setId, mol)] = mol.getProteinFile() or setRec
         return recDic
 
     def createIndepOutputs(self):
@@ -695,7 +712,7 @@ class ProtocolConsensusDocking(EMProtocol):
             if self.countMolsInCluster(clust, molSetDic) >= self.numOfOverlap.get():
                 curIndepCluster = {}
                 for mol, sRMSD in clust:
-                    inSetId = molSetDic[mol.getUniqueName()]
+                    inSetId = molSetDic[self.getConvMolKey(mol)]
                     if inSetId not in curIndepCluster:
                         curIndepCluster[inSetId] = []
                     curIndepCluster[inSetId] += [(mol, sRMSD)]
@@ -710,7 +727,7 @@ class ProtocolConsensusDocking(EMProtocol):
         '''Return {inputSetId: number of poses of that input set in the cluster}'''
         counts = {}
         for mol, _ in cluster:
-            setId = molSetDic[mol.getUniqueName()]
+            setId = molSetDic[self.getConvMolKey(mol)]
             counts[setId] = counts.get(setId, 0) + 1
         return counts
 
@@ -854,23 +871,19 @@ class ProtocolConsensusDocking(EMProtocol):
             convMolsDic = self.getConvMolsDic()
 
         mols = []
-        for molSet in self.inputMoleculesSets:
+        for setId, molSet in enumerate(self.inputMoleculesSets):
             for mol in molSet.get():
                 newMol = mol.clone()
                 if conv:
-                    newMol.setPoseFile(convMolsDic[newMol.getUniqueName()])
+                    newMol.setPoseFile(convMolsDic[self.getMolKey(setId, mol)])
                 mols.append(newMol)
         return mols
 
     def getConvMolsDic(self):
-        convMolsDic = {}
-        inDir = self.getInputMolsDir()
-        for molSet in self.inputMoleculesSets:
-            for mol in molSet.get():
-                molUName = mol.getUniqueName()
-                molFile = glob.glob(os.path.join(inDir, f"{molUName}.*"))[0]
-                convMolsDic[molUName] = molFile
-        return convMolsDic
+        '''{molecule key: converted pose file}'''
+        convMolFiles = self.getConvMolNames()
+        return {self.getMolKey(setId, mol): convMolFiles[self.getMolKey(setId, mol)]
+                for setId, molSet in enumerate(self.inputMoleculesSets) for mol in molSet.get()}
 
 
 
