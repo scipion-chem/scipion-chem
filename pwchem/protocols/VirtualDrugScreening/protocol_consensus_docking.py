@@ -35,7 +35,9 @@ same or different software
 import os, re, glob
 import numpy as np
 from scipy.cluster.hierarchy import linkage, fcluster
+from Bio.Align import PairwiseAligner
 from Bio.PDB import PDBParser, MMCIFParser, Superimposer
+from Bio.SeqUtils import seq1
 
 from pyworkflow.protocol import params
 from pyworkflow.utils import Message
@@ -478,9 +480,9 @@ class ProtocolConsensusDocking(EMProtocol):
         return sup.rotran, sup.rms, len(refAtoms)
 
     def pairCAs(self, refChains, movChains):
-        '''Pair the CA atoms of two structures chain by chain, in the order they appear in the file.
-        Residue numbering is not used, so a model numbered from 1 can be superposed on a reference
-        with its own numbering, as long as both contain the same residues in the same order'''
+        '''Pair the CA atoms of two structures chain by chain, aligning the residue sequences of each pair of
+        chains. Residue numbering is not used, and models with a different number of residues (tags, missing
+        loops, other construct boundaries) are paired residue to residue: only the aligned positions are kept'''
         chainPairs = [(cId, cId) for cId in refChains if cId in movChains]
         if not chainPairs:
             chainPairs = list(zip(refChains.keys(), movChains.keys()))
@@ -488,10 +490,20 @@ class ProtocolConsensusDocking(EMProtocol):
         refCAs, movCAs = [], []
         for refId, movId in chainPairs:
             refAtoms, movAtoms = refChains[refId], movChains[movId]
-
-            refCAs += [atom for atom, _ in zip(refAtoms, movAtoms)]
-            movCAs += [atom for _, atom in zip(refAtoms, movAtoms)]
+            for refBlock, movBlock in zip(*self.alignSequences(refAtoms, movAtoms)):
+                refCAs += refAtoms[refBlock[0]:refBlock[1]]
+                movCAs += movAtoms[movBlock[0]:movBlock[1]]
         return refCAs, movCAs
+
+    @staticmethod
+    def alignSequences(refAtoms, movAtoms):
+        '''Aligned blocks of the sequences of two lists of CA atoms: ([ref (start, end)], [mov (start, end)])'''
+        aligner = PairwiseAligner(mode='global', match_score=2, mismatch_score=-1, open_gap_score=-5,
+                                  extend_gap_score=-0.5)
+        aligner.end_gap_score = 0  # structures of different constructs differ at the ends
+        refSeq, movSeq = [''.join(seq1(atom.get_parent().get_resname()) for atom in atoms)
+                          for atoms in (refAtoms, movAtoms)]
+        return aligner.align(refSeq, movSeq)[0].aligned
 
     def getRefSetId(self):
         """Return the index of the input set whose name matches refSet"""
