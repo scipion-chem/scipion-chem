@@ -304,6 +304,9 @@ class ProtChemOperateSet(EMProtocol):
             for item in self.inputSet.get():
                 opId = self.getAttrValue(item, opAttr)
                 value = item.getAttributeValue(self.filterColumn.get())
+                if value is None:
+                    # An empty value matches no condition, so the item is not kept
+                    continue
 
                 add = False
                 if filterOp in [0, 1, 2, 3, 4, 5]: # ==, >, ...
@@ -345,17 +348,25 @@ class ProtChemOperateSet(EMProtocol):
         elif self.operation.get() == RANK:
             outNumber, descending = self.parseTopRankParam()
 
+            # Items with an empty value are never selected
             V = []
             for entry in self.inputSet.get():
-                V.append(entry.getAttributeValue(self.filterColumn.get()))
+                value = entry.getAttributeValue(self.filterColumn.get())
+                if value is not None:
+                    V.append(value)
             V.sort(reverse=descending)
 
-            threshold = V[outNumber]
+            threshold = V[outNumber] if outNumber < len(V) else None
 
             for item in self.inputSet.get():
                 opId = self.getAttrValue(item, opAttr)
                 value = item.getAttributeValue(self.filterColumn.get())
-                if descending and value>threshold:
+                if value is None:
+                    continue
+                if threshold is None:
+                    # Fewer ranked items than asked for: every one of them is selected
+                    self.addItem(outputDict, opId, item)
+                elif descending and value>threshold:
                     self.addItem(outputDict, opId, item)
                 elif not descending and value<threshold:
                     self.addItem(outputDict, opId, item)
@@ -416,7 +427,11 @@ class ProtChemOperateSet(EMProtocol):
 
     def getRefValue(self, idx=1):
         referenceValue = self.filterValue.get() if idx == 1 else self.filterValue2.get()
-        value = self.inputSet.get().getFirstItem().getAttributeValue(self.filterColumn.get())
+        value = None
+        for item in self.inputSet.get():
+            value = item.getAttributeValue(self.filterColumn.get())
+            if value is not None:
+                break
 
         if isinstance(value, float):
             referenceValue = float(referenceValue)
