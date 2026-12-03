@@ -238,7 +238,7 @@ class ProtChemOperateSet(EMProtocol):
         group = form.addGroup('Input')
         group.addParam('inputSet', params.PointerParam, pointerClass="EMSet", label='Set to filter: ',
                        condition='not operation in [1, 2, 7]', help='Principal set to operate')
-        group.addParam('inputMultiSet', params.MultiPointerParam, pointerClass="EMSet", allowsNull=True,
+        group.addParam('inputMultiSet', params.MultiPointerParam, pointerClass="EMSet", allowsNull=False,
                       label='Input sets: ', condition='operation in [1, 2, 7]')
         group.addParam('secondSet', params.PointerParam, pointerClass="EMSet", condition="operation==3",
                       label='Set with items to remove: ',
