@@ -43,6 +43,9 @@ from pwchem.utils import pdbqt2other, getBaseName, parseAtomStruct, \
 from pwchem import Plugin as pwchemPlugin
 from pwchem.constants import RDKIT_DIC
 
+SPECIFIC_ATOM_MODE = 0
+ANY_ATOM_MODE = 1
+
 
 class ProtContactLigands(EMProtocol):
     """
@@ -259,42 +262,86 @@ class ProtContactLigands(EMProtocol):
     def _defineParams(self, form):
         form.addSection(label='Input')
 
-        form.addParam('inputLigandSet', params.PointerParam,
-                      label="Input docked ligands: ", allowsNull=False,
-                      important=True, pointerClass='SetOfSmallMolecules',
-                      help='Set of docked ligands to filter.')
+        form.addParam(
+            'inputLigandSet', params.PointerParam,
+            label='Input docked ligands: ',
+            allowsNull=False, important=True,
+            pointerClass='SetOfSmallMolecules',
+            help='Set of docked ligands to filter.'
+        )
 
-        form.addParam('recChain', params.StringParam,
-                      label="Receptor chain: ", default='',
-                      help='Chain of the receptor that we want to evaluate.')
-        form.addParam('recResidue', params.StringParam,
-                      label="Receptor residue:", default='',
-                      help="Select the receptor residue to evaluate.")
-        form.addParam('recAtom', params.StringParam,
-                      label="Receptor atom:", default='',
-                      help="Select the receptor atom to evaluate. Enter the atom name displayed in PyMOL, such as OG, CA, or OD1, not the sequential label number.")
-        form.addParam('ligAtom', params.IntParam,
-                      label="Ligand atom: ", default=0,
-                      help='Atom of the ligand that we want to evaluate.')
+        form.addParam(
+            'contactMode', params.EnumParam,
+            label='Contact mode: ',
+            choices=[
+                'Specific ligand atom - specific receptor atom',
+                'Any ligand heavy atom - any atom in receptor residue'
+            ],
+            default=SPECIFIC_ATOM_MODE,
+            display=params.EnumParam.DISPLAY_HLIST,
+            help=(
+                'Choose whether to evaluate one mapped ligand atom against '
+                'one named receptor atom, or the minimum distance between '
+                'all ligand heavy atoms and all heavy atoms in the selected '
+                'receptor residue.'
+            )
+        )
 
-        form.addParam('cutoff', params.FloatParam,
-                      label="Distance cutoff (Å): ", default=4,
-                      help='Distance cutoff for evaluation.')
+        form.addParam(
+            'recChain', params.StringParam,
+            label='Receptor chain: ', default='',
+            help='Chain containing the receptor residue to evaluate.'
+        )
+        form.addParam(
+            'recResidue', params.StringParam,
+            label='Receptor residue: ', default='',
+            help='Select the receptor residue using the residue wizard.'
+        )
 
-    # --------------------------- Steps functions --------------------
+        form.addParam(
+            'recAtom', params.StringParam,
+            label='Receptor atom: ', default='',
+            condition='contactMode==0',
+            help=(
+                'Atom name in the selected residue, as displayed in PyMOL '
+                '(for example OG, CA or OD1). Only used in specific atom mode.'
+            )
+        )
+        form.addParam(
+            'ligAtom', params.IntParam,
+            label='Ligand atom: ', default=0,
+            condition='contactMode==0',
+            help=(
+                '1-based index among the heavy atoms of the first ligand pose. '
+                'Hydrogen and deuterium are excluded.'
+            )
+        )
+
+        form.addParam(
+            'cutoff', params.FloatParam,
+            label='Distance cutoff (A): ', default=4.0,
+            help='Maximum allowed distance in angstroms (inclusive).'
+        )
+
+    # ------------------------------------------------------------------
+    # Protocol steps
+    # ------------------------------------------------------------------
 
     def _insertAllSteps(self):
         self._insertFunctionStep(self.filterLigandsStep)
         self._insertFunctionStep(self.createOutputStep)
 
     def filterLigandsStep(self):
-        """Calculate atom-to-atom distances and retain passing ligands."""
+        """Evaluate every ligand and write the contact report."""
 
-        inputSet, referenceFile, cutoff, ligandAtomIndex = (
-            self._prepareFilteringInputs()
-        )
+        (
+            inputSet,
+            referenceFile,
+            cutoff,
+            ligandAtomIndex
+        ) = self._prepareFilteringInputs()
 
-        receptorCoordinates = self._prepareReceptorCoordinates(inputSet)
+        receptorData = self._prepareReceptorCoordinates(inputSet)
 
         self._passingMolecules = []
         reportFile = self._getPath('contact_distances.csv')
@@ -305,20 +352,20 @@ class ProtContactLigands(EMProtocol):
 
             for molecule in inputSet:
                 result = self._evaluateMolecule(
-                    molecule,
-                    referenceFile,
-                    receptorCoordinates,
-                    cutoff,
-                    ligandAtomIndex
+                    molecule=molecule,
+                    referenceFile=referenceFile,
+                    receptorData=receptorData,
+                    cutoff=cutoff,
+                    ligandAtomIndex=ligandAtomIndex
                 )
                 self._writeMoleculeResult(
-                    writer,
-                    molecule,
-                    result,
-                    referenceFile,
-                    receptorCoordinates,
-                    cutoff,
-                    ligandAtomIndex
+                    writer=writer,
+                    molecule=molecule,
+                    result=result,
+                    referenceFile=referenceFile,
+                    receptorData=receptorData,
+                    cutoff=cutoff,
+                    ligandAtomIndex=ligandAtomIndex
                 )
 
         self.info(
@@ -331,7 +378,6 @@ class ProtContactLigands(EMProtocol):
         """Create the output set containing the retained molecules."""
 
         inputSet = self.inputLigandSet.get()
-
         outputSet = SetOfSmallMolecules().create(
             outputPath=self._getPath()
         )
@@ -344,27 +390,22 @@ class ProtContactLigands(EMProtocol):
             outputSet.append(molecule)
 
         self._defineOutputs(outputSmallMolecules=outputSet)
-
         self._defineSourceRelation(self.inputLigandSet, outputSet)
 
         self.info(
             'Contact filtering completed: {} molecules retained out of {}.'
-            .format(
-                len(self._passingMolecules),
-                inputSet.getSize()
-            )
+            .format(len(self._passingMolecules), inputSet.getSize())
         )
 
-    # --------------------------- INFO functions -----------------------
-
-    def _summary(self):
-        return []
-
-    def _methods(self):
-        return []
+    # ------------------------------------------------------------------
+    # Validation and protocol information
+    # ------------------------------------------------------------------
 
     def _validate(self):
         validations = []
+
+        if not self.inputLigandSet.get():
+            return ['Please provide an input set of docked ligands.']
 
         molSet = self.inputLigandSet.get()
 
@@ -373,27 +414,46 @@ class ProtContactLigands(EMProtocol):
                 '{} is not docked yet.'.format(molSet)
             )
 
+        if molSet.getSize() == 0:
+            validations.append('The input ligand set is empty.')
+
         if self.cutoff.get() <= 0:
-            validations.append('Cutoff must be positive.')
+            validations.append('Distance cutoff must be positive.')
 
-        if self.ligAtom.get() < 1:
-            validations.append(
-                'Ligand atom index must be greater than or equal to 1.'
-            )
+        if not self.recChain.get().strip():
+            validations.append('Please specify a receptor chain.')
 
-        if not self.recAtom.get().strip():
-            validations.append(
-                'Please specify a receptor atom name.'
-            )
+        if not self.recResidue.get().strip():
+            validations.append('Please select a receptor residue.')
+
+        if self.contactMode.get() == SPECIFIC_ATOM_MODE:
+            if self.ligAtom.get() < 1:
+                validations.append(
+                    'Ligand heavy-atom index must be greater than or equal to 1.'
+                )
+
+            if not self.recAtom.get().strip():
+                validations.append(
+                    'Please specify a receptor atom name.'
+                )
 
         return validations
+
+    def _summary(self):
+        return []
+
+    def _methods(self):
+        return []
 
     def _warnings(self):
         return []
 
-    # --------------------------- Utility functions --------------------
+    # ------------------------------------------------------------------
+    # Input and receptor preparation
+    # ------------------------------------------------------------------
+
     def _prepareFilteringInputs(self):
-        """Validate the input set and filtering parameters."""
+        """Check the input set and obtain the reference ligand if needed."""
 
         inputSet = self.inputLigandSet.get()
         receptorFile = inputSet.getProteinFile()
@@ -404,195 +464,73 @@ class ProtContactLigands(EMProtocol):
             )
 
         cutoff = float(self.cutoff.get())
-        ligandAtomIndex = int(self.ligAtom.get())
-
-        if ligandAtomIndex < 1:
-            raise ValueError('Ligand atom index must be >= 1.')
-
         if cutoff <= 0:
             raise ValueError('Distance cutoff must be positive.')
 
-        referenceFile = self._getPoseFile(next(iter(inputSet)))
+        if inputSet.getSize() == 0:
+            raise ValueError('The input ligand set is empty.')
 
-        self.info(
-            'Reference ligand for atom mapping: {}'.format(referenceFile)
-        )
+        if self.contactMode.get() == SPECIFIC_ATOM_MODE:
+            ligandAtomIndex = int(self.ligAtom.get())
+            if ligandAtomIndex < 1:
+                raise ValueError('Ligand atom index must be >= 1.')
+
+            referenceFile = self._getPoseFile(next(iter(inputSet)))
+            self.info(
+                'Reference ligand for atom mapping: {}'.format(referenceFile)
+            )
+        else:
+            ligandAtomIndex = None
+            referenceFile = None
 
         return inputSet, referenceFile, cutoff, ligandAtomIndex
 
     def _prepareReceptorCoordinates(self, inputSet):
-        """Load the receptor and retrieve the selected atom coordinates."""
+        """Load the receptor and return coordinates for the selected residue."""
 
         receptorFile = self.convertFormat(inputSet.getProteinFile())
         receptor = parseAtomStruct(receptorFile)
         targetResidue = self._getReceptorResidue(receptor)
 
-        return self._getReceptorAtomCoordinates(targetResidue)
+        if self.contactMode.get() == SPECIFIC_ATOM_MODE:
+            coordinates = self._getReceptorAtomCoordinates(targetResidue)
+            return {
+                'mode': SPECIFIC_ATOM_MODE,
+                'coordinates': coordinates
+            }
 
-    def _evaluateMolecule(
-            self,
-            molecule,
-            referenceFile,
-            receptorCoordinates,
-            cutoff,
-            ligandAtomIndex
-    ):
-        """Map the reference ligand atom and evaluate its distance."""
+        atoms = self._getReceptorHeavyAtomCoordinates(targetResidue)
+        if not atoms:
+            raise ValueError(
+                'The selected receptor residue contains no heavy atoms.'
+            )
 
-        result = {
-            'poseFile': '',
-            'ligandCoordinates': None,
-            'ligandElement': '',
-            'poseAtomIndex': '',
-            'distance': None,
-            'error': '',
-            'keep': False
+        return {
+            'mode': ANY_ATOM_MODE,
+            'atoms': atoms,
+            'coordinates': np.asarray(
+                [atom['coordinates'] for atom in atoms],
+                dtype=float
+            )
         }
-
-        try:
-            poseFile = self._getPoseFile(molecule)
-            result['poseFile'] = poseFile
-
-            (
-                result['ligandCoordinates'],
-                result['ligandElement'],
-                result['poseAtomIndex']
-            ) = self._getMappedLigandAtomCoordinates(
-                referenceFile,
-                poseFile
-            )
-
-            result['distance'] = calculateDistance(
-                result['ligandCoordinates'],
-                receptorCoordinates
-            )
-
-            result['keep'] = result['distance'] <= cutoff
-
-            if result['keep']:
-                self._passingMolecules.append(molecule.clone())
-
-            self._logMoleculeEvaluation(
-                poseFile,
-                result,
-                receptorCoordinates,
-                ligandAtomIndex
-            )
-
-        except Exception as exc:
-            result['error'] = str(exc)
-            result['keep'] = False
-
-            self.warning(
-                'Could not evaluate {}: {}'.format(
-                    molecule.getMolName(), result['error']
-                )
-            )
-
-        return result
-
-    def _logMoleculeEvaluation(
-            self,
-            poseFile,
-            result,
-            receptorCoordinates,
-            ligandAtomIndex
-    ):
-        """Print the distance evaluation for a molecule."""
-
-        print(
-            '{} | reference heavy atom {} | '
-            'pose atom {} ({}) at {} | '
-            'receptor atom {} at {} | '
-            'distance={:.3f} A | retained={}'.format(
-                os.path.basename(poseFile),
-                ligandAtomIndex,
-                result['poseAtomIndex'],
-                result['ligandElement'],
-                np.round(result['ligandCoordinates'], 3).tolist(),
-                self.recAtom.get(),
-                np.round(receptorCoordinates, 3).tolist(),
-                result['distance'],
-                result['keep']
-            )
-        )
-
-    def _writeReportHeader(self, writer):
-        """Write the contact-distance report header."""
-
-        writer.writerow([
-            'Molecule',
-            'Pose file',
-            'Reference ligand file',
-            'Receptor chain',
-            'Receptor residue',
-            'Receptor atom',
-            'Reference heavy-atom index',
-            'Mapped pose atom index',
-            'Mapped ligand element',
-            'Ligand atom coordinates (A)',
-            'Receptor atom coordinates (A)',
-            'Distance (A)',
-            'Cutoff (A)',
-            'Retained',
-            'Error'
-        ])
-
-    def _writeMoleculeResult(
-            self,
-            writer,
-            molecule,
-            result,
-            referenceFile,
-            receptorCoordinates,
-            cutoff,
-            ligandAtomIndex
-    ):
-        """Write one molecule's evaluation to the CSV report."""
-
-        ligandCoordinates = result['ligandCoordinates']
-        distance = result['distance']
-
-        writer.writerow([
-            molecule.getMolName(),
-            result['poseFile'],
-            referenceFile,
-            self.recChain.get(),
-            self.recResidue.get(),
-            self.recAtom.get(),
-            ligandAtomIndex,
-            result['poseAtomIndex'],
-            result['ligandElement'],
-            (
-                np.round(ligandCoordinates, 3).tolist()
-                if ligandCoordinates is not None else ''
-            ),
-            np.round(receptorCoordinates, 3).tolist(),
-            '{:.3f}'.format(distance) if distance is not None else '',
-            cutoff,
-            'Yes' if result['keep'] else 'No',
-            result['error']
-        ])
 
     def _getReceptorResidue(self, structure):
         """Find the selected receptor residue using the wizard outputs."""
 
         try:
-            chainId = getChainIds(self.recChain.get())[0]
+            chainIds = getChainIds(self.recChain.get())
+            if not chainIds:
+                raise ValueError('No chain identifier was selected.')
+            chainId = chainIds[0]
+
             residueData = json.loads(self.recResidue.get())
-
-            residueIndex = str(
-                residueData['index']
-            ).split('-')[0]
-
+            residueIndex = str(residueData['index']).split('-')[0]
             residueName = residueData.get('residue', '')
 
-        except (TypeError, ValueError, KeyError) as exc:
+        except (TypeError, ValueError, KeyError, IndexError) as exc:
             raise ValueError(
-                'Could not interpret the selected receptor chain or '
-                'residue. Check the selections in the wizard. {}'.format(
-                    exc
-                )
+                'Could not interpret the selected receptor chain or residue. '
+                'Check the wizard selections. {}'.format(exc)
             )
 
         matches = []
@@ -602,7 +540,6 @@ class ProtContactLigands(EMProtocol):
                 continue
 
             chain = model[chainId]
-
             for residue in chain:
                 heteroFlag, resseq, _ = residue.id
 
@@ -622,17 +559,19 @@ class ProtContactLigands(EMProtocol):
                 .format(residueIndex, chainId)
             )
 
+        if len(matches) > 1:
+            self.warning(
+                'More than one matching residue was found; using the first.'
+            )
+
         return matches[0]
 
     def _getReceptorAtomCoordinates(self, residue):
-        """Return coordinates of the selected heavy atom in the residue."""
+        """Return coordinates of the named heavy atom in the residue."""
 
         atomName = self.recAtom.get().strip()
-
         if not atomName:
-            raise ValueError(
-                'Please specify a receptor atom name.'
-            )
+            raise ValueError('Please specify a receptor atom name.')
 
         matches = [
             atom for atom in residue.get_atoms()
@@ -644,13 +583,10 @@ class ProtContactLigands(EMProtocol):
                 atom.get_name().strip()
                 for atom in residue.get_atoms()
             ]
-
             raise ValueError(
                 'Expected exactly one atom named "{}" in residue {}, '
                 'but found {}. Available atoms: {}'.format(
-                    atomName,
-                    residue.resname,
-                    len(matches),
+                    atomName, residue.resname, len(matches),
                     ', '.join(availableAtoms)
                 )
             )
@@ -667,17 +603,252 @@ class ProtContactLigands(EMProtocol):
         return np.asarray(atom.coord, dtype=float)
 
     @staticmethod
+    def _isHeavyReceptorAtom(atom):
+        """Return True for atoms other than hydrogen or deuterium."""
+
+        element = (atom.element or '').strip().upper()
+        if element:
+            return element not in ('H', 'D')
+
+        # Fallback for structures where the element field is not populated.
+        atomName = atom.get_name().strip().upper()
+        return not atomName.startswith(('H', 'D'))
+
+    def _getReceptorHeavyAtomCoordinates(self, residue):
+        """Return all heavy-atom names, elements and coordinates in a residue."""
+
+        atoms = []
+        for atom in residue.get_atoms():
+            if not self._isHeavyReceptorAtom(atom):
+                continue
+
+            atoms.append({
+                'name': atom.get_name().strip(),
+                'element': (atom.element or '').strip().upper(),
+                'coordinates': np.asarray(atom.coord, dtype=float)
+            })
+
+        return atoms
+
+    # ------------------------------------------------------------------
+    # Per-ligand evaluation
+    # ------------------------------------------------------------------
+
+    def _evaluateMolecule(
+            self,
+            molecule,
+            referenceFile,
+            receptorData,
+            cutoff,
+            ligandAtomIndex
+    ):
+        """Evaluate one ligand according to the selected contact mode."""
+
+        result = {
+            'poseFile': '',
+            'ligandCoordinates': None,
+            'ligandElement': '',
+            'poseAtomIndex': '',
+            'receptorAtomName': '',
+            'receptorElement': '',
+            'receptorCoordinates': None,
+            'distance': None,
+            'error': '',
+            'keep': False
+        }
+
+        try:
+            poseFile = self._getPoseFile(molecule)
+            result['poseFile'] = poseFile
+
+            if self.contactMode.get() == SPECIFIC_ATOM_MODE:
+                self._evaluateSpecificAtom(
+                    result, referenceFile, poseFile,
+                    receptorData, cutoff, ligandAtomIndex
+                )
+            else:
+                self._evaluateAnyAtom(
+                    result, poseFile, receptorData, cutoff
+                )
+
+            if result['keep']:
+                self._passingMolecules.append(molecule.clone())
+
+            self._logMoleculeEvaluation(result, ligandAtomIndex)
+
+        except Exception as exc:
+            result['error'] = str(exc)
+            result['keep'] = False
+            self.warning(
+                'Could not evaluate {}: {}'.format(
+                    molecule.getMolName(), result['error']
+                )
+            )
+
+        return result
+
+    def _evaluateSpecificAtom(
+            self, result, referenceFile, poseFile,
+            receptorData, cutoff, ligandAtomIndex
+    ):
+        """Evaluate the selected mapped ligand atom against one receptor atom."""
+
+        (
+            result['ligandCoordinates'],
+            result['ligandElement'],
+            result['poseAtomIndex']
+        ) = self._getMappedLigandAtomCoordinates(referenceFile, poseFile)
+
+        result['receptorCoordinates'] = receptorData['coordinates']
+        result['receptorAtomName'] = self.recAtom.get().strip()
+
+        result['distance'] = calculateDistance(
+            result['ligandCoordinates'],
+            result['receptorCoordinates']
+        )
+        result['keep'] = result['distance'] <= cutoff
+
+    def _evaluateAnyAtom(self, result, poseFile, receptorData, cutoff):
+        """Evaluate the minimum heavy-atom distance to the selected residue."""
+
+        ligandAtoms = self._getLigandHeavyAtomCoordinates(poseFile)
+        receptorAtoms = receptorData['atoms']
+
+        if not ligandAtoms:
+            raise ValueError('The ligand contains no heavy atoms.')
+
+        ligandCoordinates = np.asarray(
+            [atom['coordinates'] for atom in ligandAtoms],
+            dtype=float
+        )
+        receptorCoordinates = receptorData['coordinates']
+
+        # Shape: (number of ligand atoms, number of receptor residue atoms).
+        delta = (
+                ligandCoordinates[:, np.newaxis, :]
+                - receptorCoordinates[np.newaxis, :, :]
+        )
+        distances = np.linalg.norm(delta, axis=2)
+
+        ligandIndex, receptorIndex = np.unravel_index(
+            np.argmin(distances), distances.shape
+        )
+
+        closestLigandAtom = ligandAtoms[ligandIndex]
+        closestReceptorAtom = receptorAtoms[receptorIndex]
+
+        result['ligandCoordinates'] = closestLigandAtom['coordinates']
+        result['ligandElement'] = closestLigandAtom['element']
+        result['poseAtomIndex'] = closestLigandAtom['atom_index']
+        result['receptorCoordinates'] = closestReceptorAtom['coordinates']
+        result['receptorAtomName'] = closestReceptorAtom['name']
+        result['receptorElement'] = closestReceptorAtom['element']
+        result['distance'] = float(distances[ligandIndex, receptorIndex])
+        result['keep'] = result['distance'] <= cutoff
+
+    def _logMoleculeEvaluation(self, result, ligandAtomIndex):
+        """Print the result of one ligand evaluation."""
+
+        mode = self.contactMode.get()
+        ligandLabel = (
+            'reference heavy atom {}'.format(ligandAtomIndex)
+            if mode == SPECIFIC_ATOM_MODE
+            else 'closest ligand atom {}'.format(result['poseAtomIndex'])
+        )
+
+        print(
+            '{} | {} ({}) at {} | receptor atom {} ({}) at {} | '
+            'distance={:.3f} A | retained={}'.format(
+                os.path.basename(result['poseFile']),
+                ligandLabel,
+                result['ligandElement'],
+                np.round(result['ligandCoordinates'], 3).tolist(),
+                result['receptorAtomName'],
+                result['receptorElement'],
+                np.round(result['receptorCoordinates'], 3).tolist(),
+                result['distance'],
+                result['keep']
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # CSV report
+    # ------------------------------------------------------------------
+
+    def _writeReportHeader(self, writer):
+        writer.writerow([
+            'Molecule',
+            'Contact mode',
+            'Pose file',
+            'Reference ligand file',
+            'Receptor chain',
+            'Receptor residue',
+            'Receptor atom',
+            'Reference ligand heavy-atom index',
+            'Ligand pose atom index (1-based RDKit index)',
+            'Ligand element',
+            'Ligand atom coordinates (A)',
+            'Receptor atom element',
+            'Receptor atom coordinates (A)',
+            'Distance (A)',
+            'Cutoff (A)',
+            'Retained',
+            'Error'
+        ])
+
+    def _writeMoleculeResult(
+            self, writer, molecule, result, referenceFile,
+            receptorData, cutoff, ligandAtomIndex
+    ):
+        modeLabel = (
+            'specific atom-atom'
+            if self.contactMode.get() == SPECIFIC_ATOM_MODE
+            else 'any ligand heavy atom-any residue heavy atom'
+        )
+
+        ligandCoordinates = result['ligandCoordinates']
+        receptorCoordinates = result['receptorCoordinates']
+        distance = result['distance']
+
+        writer.writerow([
+            molecule.getMolName(),
+            modeLabel,
+            result['poseFile'],
+            referenceFile or '',
+            self.recChain.get(),
+            self.recResidue.get(),
+            result['receptorAtomName'],
+            ligandAtomIndex if ligandAtomIndex is not None else '',
+            result['poseAtomIndex'],
+            result['ligandElement'],
+            (
+                np.round(ligandCoordinates, 3).tolist()
+                if ligandCoordinates is not None else ''
+            ),
+            result['receptorElement'],
+            (
+                np.round(receptorCoordinates, 3).tolist()
+                if receptorCoordinates is not None else ''
+            ),
+            '{:.3f}'.format(distance) if distance is not None else '',
+            cutoff,
+            'Yes' if result['keep'] else 'No',
+            result['error']
+        ])
+
+    # ------------------------------------------------------------------
+    # Molecular file handling and RDKit script calls
+    # ------------------------------------------------------------------
+
+    @staticmethod
     def _getPoseFile(molecule):
         """Obtain the pose file associated with a SmallMolecule."""
 
         poseFile = molecule.getPoseFile()
-
         if poseFile and os.path.isfile(poseFile):
             return poseFile
 
-        # Fall back to the molecule's main file.
         molFile = molecule.getFileName()
-
         if molFile and os.path.isfile(molFile):
             return molFile
 
@@ -687,26 +858,33 @@ class ProtContactLigands(EMProtocol):
         )
 
     def convertFormat(self, filename):
-        """Convert PDBQT receptor files to PDB; other formats are read directly."""
+        """Convert PDBQT receptor files to PDB; read other formats directly."""
+
         if filename.lower().endswith('.pdbqt'):
-            outFile = os.path.abspath(self._getExtraPath(getBaseName(filename) + '.pdb'))
+            outFile = os.path.abspath(
+                self._getExtraPath(getBaseName(filename) + '.pdb')
+            )
             return pdbqt2other(self, filename, outFile)
+
         return filename
 
     def _getMappedLigandAtomCoordinates(self, referenceFile, poseFile):
+        """Run the RDKit helper in map mode."""
+
         referenceFile = convertToSdf(self, referenceFile)
         poseFile = convertToSdf(self, poseFile)
 
-        # The script writes 'mapped_ligand_atom.json' into its cwd.
         outputDirectory = os.path.abspath(self._getTmpPath())
         os.makedirs(outputDirectory, exist_ok=True)
-        outputFile = os.path.join(outputDirectory, 'mapped_ligand_atom.json')
+        outputFile = os.path.join(
+            outputDirectory, 'mapped_ligand_atom.json'
+        )
 
-        # Remove any result from a previous run so it is never reused.
         if os.path.isfile(outputFile):
             os.remove(outputFile)
 
         args = (
+            '--mode map '
             '--reference "{}" '
             '--pose "{}" '
             '--atom-index {}'
@@ -727,15 +905,54 @@ class ProtContactLigands(EMProtocol):
 
         if not os.path.isfile(outputFile):
             raise RuntimeError(
-                'RDKit atom-mapping script did not produce its output file: '
-                '{}'.format(outputFile)
+                'RDKit mapping script did not produce: {}'.format(outputFile)
             )
 
         with open(outputFile, 'r') as handle:
-            result = json.load(handle)
+            data = json.load(handle)
 
         return (
-            np.asarray(result['coordinates'], dtype=float),
-            result['element'],
-            result['pose_atom_index']
+            np.asarray(data['coordinates'], dtype=float),
+            data['element'],
+            data['pose_atom_index']
         )
+
+    def _getLigandHeavyAtomCoordinates(self, poseFile):
+        """Run the RDKit helper in extract mode and return all heavy atoms."""
+
+        poseFile = convertToSdf(self, poseFile)
+
+        outputDirectory = os.path.abspath(self._getTmpPath())
+        os.makedirs(outputDirectory, exist_ok=True)
+        outputFile = os.path.join(
+            outputDirectory, 'ligand_heavy_atoms.json'
+        )
+
+        if os.path.isfile(outputFile):
+            os.remove(outputFile)
+
+        args = '--mode extract --pose "{}"'.format(
+            os.path.abspath(poseFile)
+        )
+
+        pwchemPlugin.runScript(
+            self,
+            'rdkit_map_ligand_atom.py',
+            args,
+            env=RDKIT_DIC,
+            popen=True,
+            cwd=outputDirectory
+        )
+
+        if not os.path.isfile(outputFile):
+            raise RuntimeError(
+                'RDKit extraction script did not produce: {}'.format(
+                    outputFile
+                )
+            )
+
+        with open(outputFile, 'r') as handle:
+            data = json.load(handle)
+
+        return data['atoms']
+
