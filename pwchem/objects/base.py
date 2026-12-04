@@ -2196,7 +2196,9 @@ class FastqFile(data.EMFile):
     if self.isPaired() and self.hasFileName2():
       files.append(self.getFileName2())
 
-    return [fn for fn in files if fn]
+    files.extend(self.getHtmlFiles())
+    files.append(self.getFastpJson())
+    return list(dict.fromkeys(fn for fn in files if fn))
 
   # -------------------------------------------------------
   # FastQC
@@ -2270,7 +2272,7 @@ class FastqFile(data.EMFile):
 
     htmlFiles.extend(self.getFastqcFiles())
 
-    return htmlFiles
+    return list(dict.fromkeys(htmlFiles))
 
   # -------------------------------------------------------
   # Representation
@@ -2312,6 +2314,8 @@ class AlignmentFile(data.EMFile):
     self._referenceGtf = pwobj.String(kwargs.get('referenceGtf', None))
     self._referenceName = pwobj.String(kwargs.get('referenceName', None))
     self._referenceSource = pwobj.String(kwargs.get('referenceSource', None))
+    self._referenceScientificName = pwobj.String(kwargs.get('referenceScientificName', None))
+    self._referenceAssembly = pwobj.String(kwargs.get('referenceAssembly', None))
 
     self._isSorted = pwobj.Boolean(kwargs.get('isSorted', False))
     self._isIndexed = pwobj.Boolean(kwargs.get('isIndexed', False))
@@ -2398,6 +2402,18 @@ class AlignmentFile(data.EMFile):
   def hasReferenceSource(self):
     return bool(self.getReferenceSource())
 
+  def getReferenceScientificName(self):
+    return self._referenceScientificName.get()
+
+  def setReferenceScientificName(self, value):
+    self._referenceScientificName.set(value)
+
+  def getReferenceAssembly(self):
+    return self._referenceAssembly.get()
+
+  def setReferenceAssembly(self, value):
+    self._referenceAssembly.set(value)
+
   # Status
   def isSorted(self):
     return self._isSorted.get()
@@ -2419,7 +2435,7 @@ class AlignmentFile(data.EMFile):
     self._totalReads.set(value)
 
   def hasTotalReads(self):
-    return self.getTotalReads() > 0
+    return (self.getTotalReads() or 0) > 0
 
   def getMappedReads(self):
     return self._mappedReads.get()
@@ -2428,7 +2444,7 @@ class AlignmentFile(data.EMFile):
     self._mappedReads.set(value)
 
   def hasMappedReads(self):
-    return self.getMappedReads() > 0
+    return (self.getMappedReads() or 0) > 0
 
   def getUniquelyMappedReads(self):
     return self._uniquelyMappedReads.get()
@@ -2437,7 +2453,7 @@ class AlignmentFile(data.EMFile):
     self._uniquelyMappedReads.set(value)
 
   def hasUniquelyMappedReads(self):
-    return self.getUniquelyMappedReads() > 0
+    return (self.getUniquelyMappedReads() or 0) > 0
 
   def getMultiMappedReads(self):
     return self._multiMappedReads.get()
@@ -2446,7 +2462,7 @@ class AlignmentFile(data.EMFile):
     self._multiMappedReads.set(value)
 
   def hasMultiMappedReads(self):
-    return self.getMultiMappedReads() > 0
+    return (self.getMultiMappedReads() or 0) > 0
 
   def getUnmappedReads(self):
     return self._unmappedReads.get()
@@ -2455,7 +2471,7 @@ class AlignmentFile(data.EMFile):
     self._unmappedReads.set(value)
 
   def hasUnmappedReads(self):
-    return self.getUnmappedReads() > 0
+    return (self.getUnmappedReads() or 0) > 0
 
   def getMappingRate(self):
     return self._mappingRate.get()
@@ -2464,7 +2480,7 @@ class AlignmentFile(data.EMFile):
     self._mappingRate.set(value)
 
   def hasMappingRate(self):
-    return self.getMappingRate() > 0
+    return (self.getMappingRate() or 0) > 0
 
   def getUniqueMappingRate(self):
     return self._uniqueMappingRate.get()
@@ -2473,7 +2489,7 @@ class AlignmentFile(data.EMFile):
     self._uniqueMappingRate.set(value)
 
   def hasUniqueMappingRate(self):
-    return self.getUniqueMappingRate() > 0
+    return (self.getUniqueMappingRate() or 0) > 0
 
   def getMultiMappingRate(self):
     return self._multiMappingRate.get()
@@ -2482,7 +2498,7 @@ class AlignmentFile(data.EMFile):
     self._multiMappingRate.set(value)
 
   def hasMultiMappingRate(self):
-    return self.getMultiMappingRate() > 0
+    return (self.getMultiMappingRate() or 0) > 0
 
   def getUnmappedRate(self):
     return self._unmappedRate.get()
@@ -2491,7 +2507,7 @@ class AlignmentFile(data.EMFile):
     self._unmappedRate.set(value)
 
   def hasUnmappedRate(self):
-    return self.getUnmappedRate() > 0
+    return (self.getUnmappedRate() or 0) > 0
 
   # Files
   def getIndexFile(self):
@@ -2529,15 +2545,12 @@ class AlignmentFile(data.EMFile):
     return bool(self.getCommand())
 
   def isComplete(self):
-    if not os.path.exists(self.getFileName()):
+    filename = self.getFileName()
+    if not filename or not os.path.isfile(filename) or os.path.getsize(filename) == 0:
       return False
-
-    if self.getFormat().upper() in ('BAM', 'CRAM'):
-      return (
-              self.hasIndexFile() and
-              os.path.exists(self.getIndexFile())
-      )
-
+    if (self.getFormat() or '').upper() in ('BAM', 'CRAM'):
+      index = self.getIndexFile()
+      return bool(index and os.path.isfile(index) and os.path.getsize(index) > 0)
     return True
 
   def getStatistics(self):
@@ -2565,7 +2578,8 @@ class AlignmentFile(data.EMFile):
     if self.hasLogFile():
       files.append(self.getLogFile())
 
-    return files
+    files.extend([self.getReferenceFasta(), self.getReferenceGtf()])
+    return list(dict.fromkeys(path for path in files if path))
 
   def getSummary(self):
     return {
@@ -2609,6 +2623,19 @@ class Genome(data.EMObject):
     self._source = pwobj.String(kwargs.get('source', None))
     self._release = pwobj.String(kwargs.get('release', None))
     self._ensemblSpecies = pwobj.String(kwargs.get('ensemblSpecies', None))
+    self._collection = pwobj.String(kwargs.get('collection', None))
+    self._assemblyAccession = pwobj.String(kwargs.get('assemblyAccession', None))
+    self._annotationRelease = pwobj.String(kwargs.get('annotationRelease', None))
+    self._taxonomyId = pwobj.String(kwargs.get('taxonomyId', None))
+    self._fastaUrl = pwobj.String(kwargs.get('fastaUrl', None))
+    self._gtfUrl = pwobj.String(kwargs.get('gtfUrl', None))
+    self._fastaChecksum = pwobj.String(kwargs.get('fastaChecksum', None))
+    self._gtfChecksum = pwobj.String(kwargs.get('gtfChecksum', None))
+    self._downloadDate = pwobj.String(kwargs.get('downloadDate', None))
+    self._sequenceCount = pwobj.Integer(kwargs.get('sequenceCount', None))
+    self._genomeLength = pwobj.Integer(kwargs.get('genomeLength', None))
+    self._annotationStatus = pwobj.String(kwargs.get('annotationStatus', None))
+    self._validationStatus = pwobj.String(kwargs.get('validationStatus', None))
 
     self._fastaFile = pwobj.String(kwargs.get('fastaFile', None))
     self._gtfFile = pwobj.String(kwargs.get('gtfFile', None))
@@ -2663,6 +2690,33 @@ class Genome(data.EMObject):
   def hasEnsemblSpecies(self):
     return bool(self.getEnsemblSpecies())
 
+  def getCollection(self): return self._collection.get()
+  def setCollection(self, value): self._collection.set(value)
+  def getAssemblyAccession(self): return self._assemblyAccession.get()
+  def setAssemblyAccession(self, value): self._assemblyAccession.set(value)
+  def getAnnotationRelease(self): return self._annotationRelease.get()
+  def setAnnotationRelease(self, value): self._annotationRelease.set(value)
+  def getTaxonomyId(self): return self._taxonomyId.get()
+  def setTaxonomyId(self, value): self._taxonomyId.set(value)
+  def getFastaUrl(self): return self._fastaUrl.get()
+  def setFastaUrl(self, value): self._fastaUrl.set(value)
+  def getGtfUrl(self): return self._gtfUrl.get()
+  def setGtfUrl(self, value): self._gtfUrl.set(value)
+  def getFastaChecksum(self): return self._fastaChecksum.get()
+  def setFastaChecksum(self, value): self._fastaChecksum.set(value)
+  def getGtfChecksum(self): return self._gtfChecksum.get()
+  def setGtfChecksum(self, value): self._gtfChecksum.set(value)
+  def getDownloadDate(self): return self._downloadDate.get()
+  def setDownloadDate(self, value): self._downloadDate.set(value)
+  def getSequenceCount(self): return self._sequenceCount.get()
+  def setSequenceCount(self, value): self._sequenceCount.set(value)
+  def getGenomeLength(self): return self._genomeLength.get()
+  def setGenomeLength(self, value): self._genomeLength.set(value)
+  def getAnnotationStatus(self): return self._annotationStatus.get()
+  def setAnnotationStatus(self, value): self._annotationStatus.set(value)
+  def getValidationStatus(self): return self._validationStatus.get()
+  def setValidationStatus(self, value): self._validationStatus.set(value)
+
   # -------------------------------------------------------
   # Reference files
   # -------------------------------------------------------
@@ -2694,6 +2748,10 @@ class Genome(data.EMObject):
     if self.hasGtfFile():
       return os.path.basename(self.getGtfFile())
     return None
+
+  def getFiles(self):
+    """Return the reference files associated with this genome."""
+    return list(dict.fromkeys(path for path in (self.getFastaFile(), self.getGtfFile()) if path))
 
   # -------------------------------------------------------
   # Representation
@@ -2747,6 +2805,230 @@ class SetOfGenomes(data.EMSet):
 
     return labels
 
+class RNASeqExpression(data.EMFile):
+  """Native Cufflinks/Cuffdiff expression tables and their analysis metadata.
+
+  The primary file is isoforms.fpkm_tracking. Related paths keep the
+  native output schema; condition labels are separate from sample names.
+  """
+
+  def __init__(self, filename=None, **kwargs):
+    super().__init__(filename=filename, **kwargs)
+    self._program = pwobj.String(kwargs.get('program', None))
+    self._sampleName = pwobj.String(kwargs.get('sampleName', None))
+    self._comparisonSample = pwobj.String(kwargs.get('comparisonSample', None))
+    self._sampleLabel = pwobj.String(kwargs.get('sampleLabel', None))
+    self._comparisonLabel = pwobj.String(kwargs.get('comparisonLabel', None))
+    self._referenceGtf = pwobj.String(kwargs.get('referenceGtf', None))
+    self._referenceFasta = pwobj.String(kwargs.get('referenceFasta', None))
+    self._scientificName = pwobj.String(kwargs.get('scientificName', None))
+    self._assembly = pwobj.String(kwargs.get('assembly', None))
+    self._genesFile = pwobj.String(kwargs.get('genesFile', None))
+    self._transcriptsFile = pwobj.String(kwargs.get('transcriptsFile', None))
+    self._isoformDiffFile = pwobj.String(kwargs.get('isoformDiffFile', None))
+    self._geneDiffFile = pwobj.String(kwargs.get('geneDiffFile', None))
+    self._command = pwobj.String(kwargs.get('command', None))
+
+  def getProgram(self):
+    return self._program.get()
+
+  def setProgram(self, value):
+    self._program.set(value)
+
+  def getSampleName(self):
+    return self._sampleName.get()
+
+  def setSampleName(self, value):
+    self._sampleName.set(value)
+
+  def getComparisonSample(self):
+    return self._comparisonSample.get()
+
+  def setComparisonSample(self, value):
+    self._comparisonSample.set(value)
+
+  def getSampleLabel(self):
+    return self._sampleLabel.get()
+
+  def setSampleLabel(self, value):
+    self._sampleLabel.set(value)
+
+  def getComparisonLabel(self):
+    return self._comparisonLabel.get()
+
+  def setComparisonLabel(self, value):
+    self._comparisonLabel.set(value)
+
+  def getSampleFpkmColumn(self):
+    return '{}_FPKM'.format(self.getSampleLabel()) if self.getProgram() == 'cuffdiff' and self.getSampleLabel() else 'FPKM'
+
+  def getComparisonFpkmColumn(self):
+    return '{}_FPKM'.format(self.getComparisonLabel()) if self.getProgram() == 'cuffdiff' and self.getComparisonLabel() else None
+
+  def getReferenceGtf(self):
+    return self._referenceGtf.get()
+
+  def setReferenceGtf(self, value):
+    self._referenceGtf.set(value)
+
+  def getReferenceFasta(self):
+    return self._referenceFasta.get()
+
+  def setReferenceFasta(self, value):
+    self._referenceFasta.set(value)
+
+  def getScientificName(self):
+    return self._scientificName.get()
+
+  def setScientificName(self, value):
+    self._scientificName.set(value)
+
+  def getAssembly(self):
+    return self._assembly.get()
+
+  def setAssembly(self, value):
+    self._assembly.set(value)
+
+  def getGenesFile(self):
+    return self._genesFile.get()
+
+  def setGenesFile(self, value):
+    self._genesFile.set(value)
+
+  def getTranscriptsFile(self):
+    return self._transcriptsFile.get()
+
+  def setTranscriptsFile(self, value):
+    self._transcriptsFile.set(value)
+
+  def getIsoformDiffFile(self):
+    return self._isoformDiffFile.get()
+
+  def setIsoformDiffFile(self, value):
+    self._isoformDiffFile.set(value)
+
+  def getGeneDiffFile(self):
+    return self._geneDiffFile.get()
+
+  def setGeneDiffFile(self, value):
+    self._geneDiffFile.set(value)
+
+  def getCommand(self):
+    return self._command.get()
+
+  def setCommand(self, value):
+    self._command.set(value)
+
+  def getOutputDirectory(self):
+    return os.path.dirname(self.getFileName()) if self.getFileName() else None
+
+  def getFiles(self):
+    files = [self.getFileName(), self.getGenesFile(), self.getTranscriptsFile(),
+             self.getIsoformDiffFile(), self.getGeneDiffFile(),
+             self.getReferenceGtf(), self.getReferenceFasta()]
+    return list(dict.fromkeys(path for path in files if path))
+
+  def getObjLabel(self):
+    label = self.getSampleLabel() or self.getSampleName() or 'Expression'
+    if self.getComparisonLabel():
+      label += ' vs ' + self.getComparisonLabel()
+    return label
+
+class VariantAnnotation(data.EMFile):
+    """Native tabular VEP output with reference and command metadata."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._scientificName = pwobj.String(kwargs.get('scientificName'))
+        self._assembly = pwobj.String(kwargs.get('assembly'))
+        self._cacheVersion = pwobj.Integer(kwargs.get('cacheVersion'))
+        self._command = pwobj.String(kwargs.get('command'))
+        self._sourceVcf = pwobj.String(kwargs.get('sourceVcf'))
+        self._referenceFasta = pwobj.String(kwargs.get('referenceFasta'))
+        self._statistics = pwobj.String(kwargs.get('statistics'))
+        self._selection = pwobj.String(kwargs.get('selection'))
+        self._referenceValidation = pwobj.String(kwargs.get('referenceValidation'))
+
+    def getScientificName(self):
+        return self._scientificName.get()
+
+    def getAssembly(self):
+        return self._assembly.get()
+
+    def getCacheVersion(self):
+        return self._cacheVersion.get()
+
+    def getCommand(self):
+        return self._command.get()
+
+    def getSourceVcf(self): return self._sourceVcf.get()
+    def getReferenceFasta(self): return self._referenceFasta.get()
+    def getStatistics(self): return self._statistics.get()
+    def setStatistics(self, value): self._statistics.set(value)
+    def getSelection(self): return self._selection.get()
+    def setSelection(self, value): self._selection.set(value)
+    def getReferenceValidation(self): return self._referenceValidation.get()
+
+
+class MutationReport(data.EMFile):
+    """Candidate CSV, mutation/transcript TSV and WT/MUT peptide FASTA.
+
+    The primary CSV retains seq,symbol,FPKM and unique mutant sequences,
+    while the detailed TSV keeps all accepted transcript effects.
+
+    Each row represents one annotated transcript effect; variants are not
+    collapsed across proteins and separate variants are not phased together.
+    Rejected effects are recorded separately with the reason.
+    """
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._peptidesFile = pwobj.String(kwargs.get('peptidesFile'))
+        self._mutationsFile = pwobj.String(kwargs.get('mutationsFile'))
+        self._peptideLength = pwobj.Integer(kwargs.get('peptideLength', 25))
+        self._rejectedFile = pwobj.String(kwargs.get('rejectedFile'))
+        self._scientificName = pwobj.String(kwargs.get('scientificName'))
+        self._assembly = pwobj.String(kwargs.get('assembly'))
+        self._flankSize = pwobj.Integer(kwargs.get('flankSize'))
+        self._proteinFasta = pwobj.String(kwargs.get('proteinFasta'))
+        self._expressionColumn = pwobj.String(kwargs.get('expressionColumn'))
+        self._minimumFPKM = pwobj.Float(kwargs.get('minimumFPKM', 0))
+
+    def getMutationsFile(self):
+        return self._mutationsFile.get()
+
+    def getPeptideLength(self):
+        return self._peptideLength.get()
+
+    def getPeptidesFile(self):
+        return self._peptidesFile.get()
+
+    def getRejectedFile(self):
+        return self._rejectedFile.get()
+
+    def getScientificName(self):
+        return self._scientificName.get()
+
+    def getAssembly(self):
+        return self._assembly.get()
+
+    def getFlankSize(self):
+        return self._flankSize.get()
+
+    def getProteinFasta(self):
+        return self._proteinFasta.get()
+
+    def getExpressionColumn(self):
+        return self._expressionColumn.get()
+
+    def getMinimumFPKM(self):
+        return self._minimumFPKM.get()
+
+    def getFiles(self):
+        return [path for path in (self.getFileName(), self.getPeptidesFile(),
+                                 self.getRejectedFile(), self.getProteinFasta(), self.getMutationsFile()) if path]
+
+
 class VCFFile(data.EMFile):
     """Object representing a Variant Call Format (VCF) file."""
 
@@ -2777,6 +3059,26 @@ class VCFFile(data.EMFile):
       self._isCompressed = pwobj.Boolean(
         kwargs.get('isCompressed', False)
       )
+      self._referenceFasta = pwobj.String(kwargs.get('referenceFasta', None))
+      self._tumorSample = pwobj.String(kwargs.get('tumorSample', None))
+      self._normalSample = pwobj.String(kwargs.get('normalSample', None))
+      self._filteringApplied = pwobj.Boolean(kwargs.get('filteringApplied', False))
+      self._resourceType = pwobj.String(kwargs.get('resourceType', None))
+      self._indexOrigin = pwobj.String(kwargs.get('indexOrigin', None))
+      self._validationStatus = pwobj.String(kwargs.get('validationStatus', None))
+      self._vcfVersion = pwobj.String(kwargs.get('vcfVersion', None))
+      self._sampleNames = pwobj.String(kwargs.get('sampleNames', None))
+
+    def getResourceType(self): return self._resourceType.get()
+    def setResourceType(self, value): self._resourceType.set(value)
+    def getIndexOrigin(self): return self._indexOrigin.get()
+    def setIndexOrigin(self, value): self._indexOrigin.set(value)
+    def getValidationStatus(self): return self._validationStatus.get()
+    def setValidationStatus(self, value): self._validationStatus.set(value)
+    def getVcfVersion(self): return self._vcfVersion.get()
+    def setVcfVersion(self, value): self._vcfVersion.set(value)
+    def getSampleNames(self): return self._sampleNames.get()
+    def setSampleNames(self, value): self._sampleNames.set(value)
 
     # -------------------------------------------------------
     # Species
@@ -2880,6 +3182,34 @@ class VCFFile(data.EMFile):
       self._isCompressed.set(value)
 
     # -------------------------------------------------------
+    # Calling metadata
+    # -------------------------------------------------------
+
+    def getReferenceFasta(self):
+      return self._referenceFasta.get()
+
+    def setReferenceFasta(self, value):
+      self._referenceFasta.set(value)
+
+    def getTumorSample(self):
+      return self._tumorSample.get()
+
+    def setTumorSample(self, value):
+      self._tumorSample.set(value)
+
+    def getNormalSample(self):
+      return self._normalSample.get()
+
+    def setNormalSample(self, value):
+      self._normalSample.set(value)
+
+    def getFilteringApplied(self):
+      return self._filteringApplied.get()
+
+    def setFilteringApplied(self, value):
+      self._filteringApplied.set(value)
+
+    # -------------------------------------------------------
     # Files
     # -------------------------------------------------------
 
@@ -2892,7 +3222,8 @@ class VCFFile(data.EMFile):
       if self.hasIndexFile():
         files.append(self.getIndexFile())
 
-      return files
+      files.append(self.getReferenceFasta())
+      return list(dict.fromkeys(path for path in files if path))
 
     # -------------------------------------------------------
     # Representation
