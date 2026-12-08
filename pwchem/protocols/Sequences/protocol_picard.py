@@ -386,7 +386,10 @@ class ProtPicard(GATKPreparationMixin, EMProtocol):
 
     def _runPicard(self, arguments, outputBam):
         self.clearBamOutput(outputBam)
-        self.runTool('picard', arguments)
+        # Sorting and duplicate marking spill to disk: use the protocol tmp directory.
+        tmpDir = self._getTmpPath()
+        os.makedirs(tmpDir, exist_ok=True)
+        self.runTool('picard', arguments + ['TMP_DIR=' + tmpDir])
         self.validateBamFile(outputBam)
 
     def addReadGroupsStep(self):

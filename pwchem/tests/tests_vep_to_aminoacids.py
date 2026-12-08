@@ -77,6 +77,17 @@ class TestVEPToAminoacids(unittest.TestCase):
                 tables.append(list(csv.DictReader(handle, delimiter=delimiter)))
         return tables
 
+    def testDefaultExpressionColumn(self):
+        protocol = ProtVEPToAminoacids(workingDir=self.work.name)
+        cuffdiff = RNASeqExpression(program='cuffdiff', sampleLabel='tumor', comparisonLabel='normal')
+        protocol.inputExpression.set(cuffdiff)
+        self.assertEqual(protocol._getExpressionColumn(), 'tumor_FPKM')
+        protocol.expressionColumn.set('normal_FPKM')
+        self.assertEqual(protocol._getExpressionColumn(), 'normal_FPKM')
+        protocol.expressionColumn.set('')
+        protocol.inputExpression.set(RNASeqExpression(program='cufflinks'))
+        self.assertEqual(protocol._getExpressionColumn(), 'FPKM')
+
     def testExactly25ResiduesAndCentralMutation(self):
         rows, rejected, candidates = self._run()
         self.assertEqual(rejected, [])

@@ -26,6 +26,9 @@
 
 import json
 import os
+import subprocess
+import tempfile
+import unittest
 
 from pyworkflow.tests import BaseTest, DataSet, setupTestProject
 
@@ -164,3 +167,29 @@ class TestImportVCF(BaseTest):
         self.assertTrue(
             vcf.getFileName().endswith('.vcf.gz')
         )
+
+
+class TestImportVCFMetadata(unittest.TestCase):
+    def test_import_bgzf_with_adjacent_index_and_metadata(self):
+        with tempfile.TemporaryDirectory() as work:
+            plain = os.path.join(work, 'source.vcf')
+            compressed = plain + '.gz'
+            with open(plain, 'w') as handle:
+                handle.write('##fileformat=VCFv4.2\n##contig=<ID=1,length=100>\n'
+                             '#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n'
+                             '1\t1\t.\tA\tC,G\t.\t.\t.\n')
+            binary = '/home/nap/miniconda3/envs/rnaseq-1.0/bin/bcftools'
+            subprocess.run([binary, 'view', '-Oz', '-o', compressed, plain], check=True)
+            subprocess.run([binary, 'index', '-t', compressed], check=True)
+            protocol = ProtImportVCF(workingDir=work)
+            os.makedirs(protocol._getExtraPath(), exist_ok=True)
+            data = protocol._normalizeVCFEntry({'vcfFile': compressed, 'database': 'dbSNP',
+                                                'release': '1', 'resourceType': 'Known sites'}, 1)
+            obj = protocol._createVCF(data, 'test')
+            self.assertEqual(obj.getResourceType(), 'Known sites')
+            self.assertEqual(obj.getDatabase(), 'dbSNP')
+            self.assertEqual(obj.getIndexOrigin(), 'imported')
+            self.assertEqual(obj.getVcfVersion(), 'VCFv4.2')
+            self.assertEqual(obj.getSampleNames(), '[]')
+            self.assertIsNone(obj.getVariantType())
+            self.assertTrue(os.path.isfile(obj.getIndexFile()))

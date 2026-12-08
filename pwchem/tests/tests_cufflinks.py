@@ -64,6 +64,7 @@ class TestCufflinks(BaseTest):
         cls._genomes = None
         cls._knownSites = None
         cls._alignments = {}
+        cls._starIndex = None
 
     def _launchWithOutput(self, protocol, name):
         self.launchProtocol(protocol)
@@ -131,15 +132,20 @@ class TestCufflinks(BaseTest):
             isPaired=False, runFastqc=False
         )
         reads = self._launchWithOutput(importReads, 'outputFastq')
+        # The first subset builds the chr1 STAR index and keeps it; the second
+        # reuses it ("Reuse genome index"), avoiding a second index build.
         star = self.newProtocol(
             ProtRNASeqAlignment, objLabel='STAR ' + sample,
             genomeIndex=0, aligner=ProtRNASeqAlignment.ALIGN_STAR,
-            rnaStrandness=0, keepIntermediateFiles=False,
+            rnaStrandness=0, keepIntermediateFiles=cls._starIndex is None,
+            useExistingIndex=cls._starIndex is not None, existingIndex=cls._starIndex,
             numberOfThreads=4, numberOfMpi=1
         )
         star.inputFastq.set(reads)
         star.inputGenomes.set(self._getGenomes())
         aligned = self._launchWithOutput(star, 'outputAlignment')
+        if cls._starIndex is None:
+            cls._starIndex = star._getIndexPath()
         picard = self.newProtocol(
             ProtPicard, objLabel='Read groups and duplicates ' + sample,
             addReadGroups=True, markDuplicates=True, reorderBam=False

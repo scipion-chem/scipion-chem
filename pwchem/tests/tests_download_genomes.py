@@ -37,6 +37,25 @@ from pwchem.utils.utilsSpecies import GenomicResourceMixin
 class TestGenomicResourceHelpers(unittest.TestCase):
     """Offline regression checks for shared genome/VCF metadata helpers."""
 
+    def testNcbiLatestSelectsReferenceGenome(self):
+        """datasets summary emits snake_case; T2T-CHM13 must not replace GRCh38."""
+        from pwchem.utils.utilsSpecies import GenomicResourceMixin
+        reports = [{'accession': 'GCF_000001405.40',
+                    'assembly_info': {'assembly_name': 'GRCh38.p14', 'release_date': '2022-02-03',
+                                      'refseq_category': 'reference genome', 'assembly_status': 'current'}},
+                   {'accession': 'GCF_009914755.1',
+                    'assembly_info': {'assembly_name': 'T2T-CHM13v2.0', 'release_date': '2023-01-24',
+                                      'assembly_status': 'current'}}]
+        selected = GenomicResourceMixin.selectNcbiAssembly(reports)
+        self.assertEqual(GenomicResourceMixin.getNcbiAccession(selected), 'GCF_000001405.40')
+        for report in reports:
+            report['assembly_info'].pop('refseq_category', None)
+        selected = GenomicResourceMixin.selectNcbiAssembly(reports)
+        self.assertEqual(GenomicResourceMixin.getNcbiAccession(selected), 'GCF_009914755.1')
+        reports[0]['assembly_info']['assembly_status'] = 'suppressed'
+        self.assertFalse(GenomicResourceMixin.isCurrentNcbiAssembly(reports[0]))
+        self.assertTrue(GenomicResourceMixin.isCurrentNcbiAssembly({'assemblyInfo': {}}))
+
     def testEnsemblChoosesStandardReleaseAnnotation(self):
         class Response:
             def __enter__(self):
@@ -175,7 +194,8 @@ class TestDownloadGenomes(BaseTest):
             ProtDownloadGenomes,
             source=ProtDownloadGenomes.SOURCE_NCBI,
             genomeSelection=ProtDownloadGenomes.GENOME_COMMON,
-            commonSpecies='Homo sapiens',
+            # Small RefSeq reference genome (100 Mb) with annotation.
+            commonSpecies='Caenorhabditis elegans',
             ncbiAssemblies='Latest',
             downloadAnnotation=True,
             overwrite=False
@@ -207,7 +227,7 @@ class TestDownloadGenomes(BaseTest):
         assertHandle(
             self.assertEqual,
             genome.getScientificName(),
-            'Homo sapiens',
+            'Caenorhabditis elegans',
             cwd=prot.getWorkingDir()
         )
 
@@ -320,7 +340,8 @@ class TestDownloadGenomes(BaseTest):
             ProtDownloadGenomes,
             source=ProtDownloadGenomes.SOURCE_NCBI,
             genomeSelection=ProtDownloadGenomes.GENOME_CUSTOM,
-            customSpecies='Homo sapiens;Mus musculus',
+            # Small RefSeq reference genomes (12 Mb and 100 Mb).
+            customSpecies='Schizosaccharomyces pombe;Caenorhabditis elegans',
             ncbiAssemblies='Latest',
             downloadAnnotation=False,
             overwrite=False
@@ -378,16 +399,9 @@ class TestDownloadGenomes(BaseTest):
             )
 
         assertHandle(
-            self.assertIn,
-            'Homo sapiens',
-            scientificNames,
-            cwd=prot.getWorkingDir()
-        )
-
-        assertHandle(
-            self.assertIn,
-            'Mus musculus',
-            scientificNames,
+            self.assertEqual,
+            sorted(scientificNames),
+            ['Caenorhabditis elegans', 'Schizosaccharomyces pombe'],
             cwd=prot.getWorkingDir()
         )
 

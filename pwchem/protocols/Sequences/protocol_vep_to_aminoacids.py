@@ -94,7 +94,10 @@ class ProtVEPToAminoacids(EMProtocol):
         form.addParam('proteinFasta', FileParam, default='', allowsNull=True, label='UniParc FASTA (optional):',
                       help='Leave empty to download unique UPI proteins; a sequence snapshot is saved.')
         form.addParam('expressionColumn', StringParam, default='', label='FPKM column:',
-                      help='Empty selects FPKM for Cufflinks. Cuffdiff requires an explicit condition column.')
+                      help='Empty selects FPKM for Cufflinks and the first condition column '
+                           '(<first label>_FPKM, e.g. tumor_FPKM) for Cuffdiff, as the reference '
+                           'pipeline uses the expression of the analysed sample. Type another '
+                           'column, e.g. normal_FPKM, to use the second condition.')
         form.addSection(label='Peptide selection')
         form.addParam('peptideLength', IntParam, default=25, label='Peptide length (aa):',
                       help='Odd length; 25 gives 12 residues on each side of the mutation.')
@@ -138,7 +141,7 @@ class ProtVEPToAminoacids(EMProtocol):
             raise RuntimeError('; '.join(errors))
         with tempfile.TemporaryDirectory(prefix='peptides_', dir=self._getExtraPath()) as work:
             self.buildMutationReport(self.inputAnnotations.get().getFileName(), self.proteinFasta.get(), work,
-                expression=self.inputExpression.get().getFileName(), expressionColumn=self.expressionColumn.get(),
+                expression=self.inputExpression.get().getFileName(), expressionColumn=self._getExpressionColumn(),
                 minimumFPKM=self.minimumFPKM.get(), peptideLength=self.peptideLength.get(),
                 cacheDirectory=self._getExtraPath('uniparc_cache'))
             destination = self._getExtraPath('mutations')
@@ -155,13 +158,55 @@ class ProtVEPToAminoacids(EMProtocol):
             scientificName=obj.getScientificName(), assembly=obj.getAssembly(),
             peptideLength=self.peptideLength.get(), flankSize=self.peptideLength.get() // 2,
             proteinFasta=self._getExtraPath('mutations', 'reference_sequences.fasta'),
-            expressionColumn=self.expressionColumn.get() or 'FPKM', minimumFPKM=self.minimumFPKM.get())
+            expressionColumn=self._getExpressionColumn(), minimumFPKM=self.minimumFPKM.get())
         self._defineOutputs(outputMutations=output)
         self._defineSourceRelation(obj, output)
         self._defineSourceRelation(expression, output)
 
+    def _getExpressionColumn(self):
+        """Explicit column, otherwise FPKM (Cufflinks) or the first Cuffdiff condition."""
+        column = (self.expressionColumn.get() or '').strip()
+        expression = self.inputExpression.get()
+        if column or expression is None:
+            return column or 'FPKM'
+        return expression.getSampleFpkmColumn()
+
+    @staticmethod
+    def _countRows(path, header=True):
+        if not path or not os.path.isfile(path):
+            return None
+        with open(path) as handle:
+            return max(0, sum(1 for line in handle if line.strip()) - (1 if header else 0))
+
+    @staticmethod
+    def readRejectionReasons(path):
+        import csv
+        reasons = {}
+        if path and os.path.isfile(path):
+            with open(path, newline='') as handle:
+                for row in csv.DictReader(handle, delimiter='\t'):
+                    reasons[row.get('reason') or 'unknown'] = reasons.get(row.get('reason') or 'unknown', 0) + 1
+        return reasons
+
     def _summary(self):
-        return ['UniParc mutant peptides: {} aa; Cufflinks FPKM matched by symbol.'.format(self.peptideLength.get())]
+        summary = ['Peptide length: {} aa ({} residues on each side of the mutation).'.format(
+                       self.peptideLength.get(), self.peptideLength.get() // 2),
+                   'Expression column: {}; minimum FPKM: {}.'.format(
+                       self._getExpressionColumn(), self.minimumFPKM.get())]
+        output = getattr(self, 'outputMutations', None)
+        if output is None:
+            return summary
+        try:
+            summary.extend([
+                'Accepted missense effects: {}'.format(self._countRows(output.getMutationsFile())),
+                'Unique mutant peptides (candidates.csv): {}'.format(self._countRows(output.getFileName())),
+                'Rejected effects: {}'.format(self._countRows(output.getRejectedFile()))])
+            for reason, count in sorted(self.readRejectionReasons(output.getRejectedFile()).items(),
+                                        key=lambda item: -item[1]):
+                summary.append('  - {}: {}'.format(reason, count))
+        except (OSError, ValueError) as error:
+            summary.append('Result statistics unavailable: {}'.format(error))
+        return summary
 
     @classmethod
     def readSymbolExpression(cls, path, column=''):

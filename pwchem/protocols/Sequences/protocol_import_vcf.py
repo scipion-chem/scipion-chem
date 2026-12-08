@@ -104,6 +104,25 @@ class ProtImportVCF(EMProtocol):
         name = '_'.join(part for part in parts if part)
         return re.sub(r'[^\w.-]+', '_', name).strip('._-') or 'variants'
 
+    @staticmethod
+    def _readVersionAndSamples(path, compressed):
+        opener = gzip.open if compressed else open
+        with opener(path, 'rt') as handle:
+            version = handle.readline().strip().partition('=')[2]
+            for line in handle:
+                if line.startswith('#CHROM\t'):
+                    return version, line.rstrip('\r\n').split('\t')[9:]
+        return version, []
+
+    @staticmethod
+    def _replaceImportedVCF(stagedVCF, importedVCF, stagedIndex, importedIndex):
+        os.replace(stagedVCF, importedVCF)
+        for suffix in ('.tbi', '.csi', '.idx'):
+            oldIndex = importedVCF + suffix
+            if os.path.lexists(oldIndex):
+                os.remove(oldIndex)
+        os.replace(stagedIndex, importedIndex)
+
     def _createVCF(self, vcfData, safeName):
         source = vcfData['vcfFile']
         extension = self.VCF_GZ_EXTENSION if source.endswith(self.VCF_GZ_EXTENSION) else '.vcf'
@@ -114,21 +133,10 @@ class ProtImportVCF(EMProtocol):
             stagedIndex = self._ensureVCFIndex(source, stagedVCF, vcfData['indexFile'])
             importedIndex = importedVCF + os.path.splitext(stagedIndex)[1]
             GATKPreparationMixin.readVCFContigs(stagedVCF)
-            opener = gzip.open if extension == self.VCF_GZ_EXTENSION else open
-            with opener(stagedVCF, 'rt') as handle:
-                version = handle.readline().strip().partition('=')[2]
-                samples = []
-                for line in handle:
-                    if line.startswith('#CHROM\t'):
-                        samples = line.rstrip('\r\n').split('\t')[9:]
-                        break
-            origin = 'generated' if not self._isUsableIndex(vcfData['indexFile'], source) and not self._findAdjacentVCFIndex(source) else 'imported'
-            os.replace(stagedVCF, importedVCF)
-            for suffix in ('.tbi', '.csi', '.idx'):
-                oldIndex = importedVCF + suffix
-                if os.path.lexists(oldIndex):
-                    os.remove(oldIndex)
-            os.replace(stagedIndex, importedIndex)
+            version, samples = self._readVersionAndSamples(stagedVCF, extension == self.VCF_GZ_EXTENSION)
+            imported = self._isUsableIndex(vcfData['indexFile'], source) or self._findAdjacentVCFIndex(source)
+            origin = 'imported' if imported else 'generated'
+            self._replaceImportedVCF(stagedVCF, importedVCF, stagedIndex, importedIndex)
 
         vcf = VCFFile(filename=importedVCF)
         if vcfData['scientificName']:
@@ -266,17 +274,22 @@ class ProtImportVCF(EMProtocol):
         except ValueError as error:
             return [str(error)]
 
+    @staticmethod
+    def _formatVCFSummary(obj):
+        return ('{}; assembly: {}; database: {}; release: {}; resource: {}; samples: {}; compression: {}; '
+                'index: {} ({}); {}').format(
+            obj.getScientificName() or 'unknown', obj.getAssembly() or 'unknown', obj.getDatabase() or 'unknown',
+            obj.getRelease() or 'unknown', obj.getResourceType() or 'unspecified',
+            len(json.loads(obj.getSampleNames() or '[]')), 'BGZF' if obj.isCompressed() else 'none',
+            os.path.splitext(obj.getIndexFile() or '')[1] or 'missing', obj.getIndexOrigin() or 'unknown',
+            obj.getValidationStatus() or 'not checked')
+
     def _summary(self):
         if not hasattr(self, 'outputVCFs'):
             return ['No VCFs imported.']
         summary = ['Imported VCFs: {}'.format(self.outputVCFs.getSize())]
         for obj in self.outputVCFs:
-            summary.append('{}; assembly: {}; database: {}; release: {}; resource: {}; samples: {}; compression: {}; index: {} ({}); {}'.format(
-                obj.getScientificName() or 'unknown', obj.getAssembly() or 'unknown', obj.getDatabase() or 'unknown',
-                obj.getRelease() or 'unknown', obj.getResourceType() or 'unspecified',
-                len(json.loads(obj.getSampleNames() or '[]')), 'BGZF' if obj.isCompressed() else 'none',
-                os.path.splitext(obj.getIndexFile() or '')[1] or 'missing', obj.getIndexOrigin() or 'unknown',
-                obj.getValidationStatus() or 'not checked'))
+            summary.append(self._formatVCFSummary(obj))
             if obj.getIndexOrigin() == 'imported':
                 summary.append('WARNING: index signature and timestamp do not prove correspondence to this VCF.')
         return summary

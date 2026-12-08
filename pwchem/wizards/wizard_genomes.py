@@ -43,6 +43,7 @@ from pwchem.protocols.Sequences.protocol_import_genomes import ProtImportGenomes
 from pwchem.protocols.Sequences.protocol_gatk import ProtGATK
 from pwchem.protocols.Sequences.protocol_gatk_mutect2 import ProtGATKMutect2
 from pwchem.protocols.Sequences.protocol_import_vcf import ProtImportVCF
+from pwchem.utils.utilsRNA import getSetItemLabel
 from pwchem.utils.utilsSpecies import getCommonSpecies
 
 ALL_FILES = ('All files', '*')
@@ -99,8 +100,8 @@ class SelectItemFromSetWizard(VariableWizard):
     """
     Generic wizard to select one item from a Scipion Set.
 
-    The selected item is stored as its zero-based index in the
-    corresponding protocol parameter.
+    The selected item is stored as its label (species, assembly, release,
+    source and file name) in the corresponding protocol parameter.
     """
 
     _targets, _inputs, _outputs = [], {}, {}
@@ -127,67 +128,13 @@ class SelectItemFromSetWizard(VariableWizard):
             )
             return
 
-        labels = []
-
-        for index, item in enumerate(inputSet):
-            label = self._getItemLabel(index, item)
-            labels.append(String(label))
-
+        labels = [String(getSetItemLabel(item)) for item in inputSet]
         provider = ListTreeProviderString(labels)
-
-        dlg = dialog.ListDialog(
-            form.root,
-            'Available items',
-            provider,
-            'Select one item'
-        )
-
+        dlg = dialog.ListDialog(form.root, 'Available items', provider, 'Select one item')
         if not dlg.resultYes() or not dlg.values:
             return
-
-        selectedLabel = dlg.values[0].get()
-
-        selectedIndex = int(
-            selectedLabel.split(' - ', 1)[0]
-        )
-
-        form.setVar(
-            outputParams[0],
-            selectedIndex
-        )
-
-    @staticmethod
-    def _getItemLabel(index, item):
-        """
-        Build a descriptive label using the metadata available
-        in the object.
-
-        This works for Genome, VCFFile and other compatible
-        Scipion objects.
-        """
-        parts = [str(index)]
-
-        # Genome / VCF metadata
-        for getterName in (
-                'getScientificName',
-                'getAssembly',
-                'getRelease',
-                'getSource',
-                'getDatabase'
-        ):
-            if hasattr(item, getterName):
-                value = getattr(item, getterName)()
-
-                if value:
-                    parts.append(str(value))
-
-        if hasattr(item, 'getFileName'):
-            value = item.getFileName()
-
-            if value:
-                parts.append(os.path.basename(value))
-
-        return ' - '.join(parts)
+        # The label identifies the item in the form and in the protocol.
+        form.setVar(outputParams[0], dlg.values[0].get())
 
 
 # -------------------------------------------------------------------------

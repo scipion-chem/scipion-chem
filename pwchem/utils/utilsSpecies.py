@@ -195,16 +195,25 @@ class GenomicResourceMixin:
         """Resolve NCBI taxonomy identifiers using Datasets, including lineage when requested."""
         from pwchem import Plugin
         from pwchem.constants import RNASEQ_DIC
+        taxon = str(taxon).strip()
+        # A value starting with '-' would be read by datasets as an option.
+        if not taxon or taxon.startswith('-') or '\x00' in taxon:
+            raise RuntimeError('Invalid NCBI taxon: {!r}'.format(taxon))
         output = self._getTmpPath('taxonomy_{}.jsonl'.format(self.safeName(taxon)))
         if os.path.exists(output):
             os.remove(output)
         args = 'summary taxonomy taxon {} {} --as-json-lines > {}'.format(
-            shlex.quote(str(taxon)), '--parents' if includeParents else '', shlex.quote(output))
+            shlex.quote(taxon), '--parents' if includeParents else '', shlex.quote(output))
         try:
             Plugin.runCondaCommand(self, args, RNASEQ_DIC, 'datasets')
             records = self.readJsonLines(output)
-            identifiers = {str(record.get('taxonomy', {}).get('taxId')) for record in records
-                           if record.get('taxonomy', {}).get('taxId') is not None}
+            identifiers = set()
+            for record in records:
+                taxonomy = record.get('taxonomy') or {}
+                # datasets CLI emits snake_case ('tax_id'); older/other outputs use 'taxId'
+                taxid = taxonomy.get('tax_id', taxonomy.get('taxId'))
+                if taxid is not None:
+                    identifiers.add(str(taxid))
             if not identifiers:
                 raise RuntimeError('No taxonomy identifier returned for {}.'.format(taxon))
             return identifiers
@@ -217,12 +226,55 @@ class GenomicResourceMixin:
         taxid = organism.get('taxId') or organism.get('tax_id')
         if not taxid:
             raise RuntimeError('NCBI assembly report does not contain an organism taxonomy ID.')
+        try:
+            # The identifier comes from a downloaded report: accept only a positive integer.
+            taxid = int(taxid)
+        except (TypeError, ValueError) as error:
+            raise RuntimeError('Invalid NCBI organism taxonomy ID: {!r}'.format(taxid)) from error
+        if taxid <= 0:
+            raise RuntimeError('Invalid NCBI organism taxonomy ID: {}'.format(taxid))
         requestedIds = self.getNcbiTaxonomyIds(requested)
         if len(requestedIds) != 1:
             raise RuntimeError('NCBI taxonomy query is ambiguous for {}.'.format(requested))
         if not requestedIds.intersection(self.getNcbiTaxonomyIds(taxid, includeParents=True)):
             raise RuntimeError('NCBI assembly organism taxid {} is incompatible with {}.'.format(taxid, requested))
         return str(taxid)
+
+    @staticmethod
+    def getNcbiValue(data, camelName, snakeName):
+        """NCBI Datasets reports use camelCase in downloaded packages and
+        snake_case in recent 'datasets summary' output: accept both."""
+        value = (data or {}).get(camelName)
+        return value if value is not None else (data or {}).get(snakeName)
+
+    @classmethod
+    def getNcbiAssemblyInfo(cls, report):
+        return cls.getNcbiValue(report, 'assemblyInfo', 'assembly_info') or {}
+
+    @classmethod
+    def getNcbiAccession(cls, report):
+        return (report.get('accession') or cls.getNcbiValue(report, 'currentAccession', 'current_accession')
+                or '')
+
+    @classmethod
+    def isCurrentNcbiAssembly(cls, report):
+        status = cls.getNcbiValue(cls.getNcbiAssemblyInfo(report), 'assemblyStatus', 'assembly_status')
+        return str(status or 'current').lower() not in ('suppressed', 'retired', 'previous', 'replaced')
+
+    @classmethod
+    def selectNcbiAssembly(cls, reports):
+        """Select the assembly NCBI designates as the species reference genome
+        (e.g. GRCh38 for human, GRCm39 for mouse); without one, the most
+        recently released assembly. Release dates alone are not a sound
+        criterion: alternative assemblies such as T2T-CHM13 coexist with the
+        reference used by annotation, dbSNP and VEP resources."""
+        def key(report):
+            info = cls.getNcbiAssemblyInfo(report)
+            category = str(cls.getNcbiValue(info, 'refseqCategory', 'refseq_category') or '').lower()
+            date = (cls.getNcbiValue(info, 'releaseDate', 'release_date')
+                    or cls.getNcbiValue(info, 'submissionDate', 'submission_date') or '')
+            return category == 'reference genome', date, cls.getNcbiAccession(report)
+        return max(reports, key=key)
 
     @staticmethod
     def readJsonLines(filename):

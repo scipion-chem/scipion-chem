@@ -31,11 +31,11 @@ import os
 import re
 
 from pyworkflow.protocol.params import (
-    BooleanParam, EnumParam, IntParam, PointerParam, StringParam
+    BooleanParam, EnumParam, PointerParam, StringParam
 )
 from pwem.protocols import EMProtocol
 
-from pwchem.utils.utilsRNA import GATKPreparationMixin
+from pwchem.utils.utilsRNA import GATKPreparationMixin, findSetItem
 from pwchem.objects import VCFFile
 from .protocol_cufflinks import ProtCufflinks
 
@@ -153,7 +153,7 @@ class ProtGATKMutect2(GATKPreparationMixin, EMProtocol):
 
     germlineVCFs : SetOfVCFFiles, optional
         Germline population resource used when ``useGermlineResource`` is
-        enabled. Select one VCF using the zero-based ``germlineIndex``.
+        enabled. Select one VCF by name with the ``germlineIndex`` wizard.
         The resource must be suitable for Mutect2, including the population
         allele-frequency annotations it expects, and match the assembly.
         Its header must declare INFO/AF with Number=A and Type=Float. This
@@ -162,7 +162,7 @@ class ProtGATKMutect2(GATKPreparationMixin, EMProtocol):
 
     ponVCFs : SetOfVCFFiles, optional
         Panel of normals used when ``usePanelOfNormals`` is enabled.
-        Select one VCF using the zero-based ``ponIndex``. This must be a
+        Select one VCF by name with the ``ponIndex`` wizard. This must be a
         panel prepared for somatic calling, rather than an arbitrary VCF
         from a single normal sample, and must match the reference assembly.
 
@@ -356,49 +356,52 @@ class ProtGATKMutect2(GATKPreparationMixin, EMProtocol):
                  'its single sample automatically. An explicit value must match exactly.'
         )
 
-        form.addSection(label='Optional resources')
-        form.addParam(
+        group = form.addGroup('Optional resources')
+        group.addParam(
             'useGermlineResource', BooleanParam, default=False,
             label='Use germline resource:'
         )
-        form.addParam(
+        group.addParam(
             'germlineVCFs', PointerParam, pointerClass='SetOfVCFFiles',
             condition='useGermlineResource', label='Germline VCFs:'
         )
-        form.addParam(
-            'germlineIndex', IntParam, default=0,
-            condition='useGermlineResource', label='Germline VCF index:',
-            help='Zero-based index of the resource in the VCF set.'
+        group.addParam(
+            'germlineIndex', StringParam,
+            condition='useGermlineResource', label='Germline VCF:',
+            help='Click the wand icon to choose the resource from the list of VCF names; '
+                 'it can be left empty when the set contains a single VCF.'
         )
-        form.addParam(
+        group.addParam(
             'usePanelOfNormals', BooleanParam, default=False,
             label='Use panel of normals:'
         )
-        form.addParam(
+        group.addParam(
             'ponVCFs', PointerParam, pointerClass='SetOfVCFFiles',
             condition='usePanelOfNormals', label='Panel of normals VCFs:'
         )
-        form.addParam(
-            'ponIndex', IntParam, default=0,
-            condition='usePanelOfNormals', label='Panel of normals VCF index:',
-            help='Zero-based index of the PoN in the VCF set.'
+        group.addParam(
+            'ponIndex', StringParam,
+            condition='usePanelOfNormals', label='Panel of normals VCF:',
+            help='Click the wand icon to choose the panel of normals from the list of VCF names; '
+                 'it can be left empty when the set contains a single VCF.'
         )
 
-        form.addSection(label='RNA-seq calling options')
-        form.addParam(
+        form.addSection(label='Calling')
+        group = form.addGroup('RNA-seq calling options')
+        group.addParam(
             'disableMateOnSameContigFilter', BooleanParam, default=True,
             label='Disable same-contig mate filter:',
             help='Pass --disable-read-filter MateOnSameContigOrNoMappedMateReadFilter, '
                  'as in the reference RNA-seq script.'
         )
-        form.addParam(
+        group.addParam(
             'dontUseSoftClippedBases', BooleanParam, default=True,
             label='Exclude soft-clipped bases:',
             help='Pass --dont-use-soft-clipped-bases, as in the reference RNA-seq script.'
         )
 
-        form.addSection(label='Variant filtering')
-        form.addParam(
+        group = form.addGroup('Variant selection and filtering')
+        group.addParam(
             'variantType', EnumParam, default=0,
             choices=self.VARIANT_TYPES, label='Variant types:',
             help='Select the variants reported in the output VCFs. '
@@ -408,7 +411,7 @@ class ProtGATKMutect2(GATKPreparationMixin, EMProtocol):
                  'are excluded in either exclusive mode. All variant types '
                  'retains all Mutect2 calls.'
         )
-        form.addParam(
+        group.addParam(
             'filterCalls', BooleanParam, default=False,
             label='Run FilterMutectCalls:',
             help='Optional filtering, disabled by default to match the reference script. '
@@ -484,17 +487,9 @@ class ProtGATKMutect2(GATKPreparationMixin, EMProtocol):
 
     @staticmethod
     def _getSelectedResource(pointer, indexParam):
-        vcfSet = pointer.get()
-        if vcfSet is None or vcfSet.getSize() == 0:
-            raise RuntimeError('A non-empty SetOfVCFFiles is required.')
-        index = indexParam.get()
-        if index is None or index < 0 or index >= vcfSet.getSize():
-            raise RuntimeError('VCF index {} is out of range (size {}).'.format(index, vcfSet.getSize()))
-        for position, vcf in enumerate(vcfSet):
-            if position == index:
-                GATKPreparationMixin.checkNonempty(vcf.getFileName(), 'Selected resource VCF')
-                return vcf
-        raise RuntimeError('Unable to retrieve the selected resource VCF.')
+        vcf = findSetItem(pointer.get(), indexParam.get(), 'resource VCF')[1]
+        GATKPreparationMixin.checkNonempty(vcf.getFileName(), 'Selected resource VCF')
+        return vcf
 
     @staticmethod
     def _validateGermlineAF(path):
@@ -731,33 +726,45 @@ class ProtGATKMutect2(GATKPreparationMixin, EMProtocol):
             'Soft-clipped bases excluded: {}'.format(self.dontUseSoftClippedBases.get())
         ]
         if hasattr(self, 'outputVCF'):
-            summary.append('Tumor sample: {}'.format(self.outputVCF.getTumorSample()))
-            if self.outputVCF.getNormalSample():
-                summary.append('Normal sample: {}'.format(self.outputVCF.getNormalSample()))
-            summary.append('Output VCF: {}'.format(self.outputVCF.getFileName()))
-            summary.append('Original Mutect2 candidates: {}'.format(self._getUnfilteredVcf()))
-            if self.variantType.get() != 0:
-                summary.append('Unfiltered selected records: {}'.format(self.outputUnfilteredVCF.getFileName()))
-            summary.append('Index: {}'.format(self.outputVCF.getIndexFile() or 'not available'))
-            summary.append('Species: {}; assembly: {}'.format(self.outputVCF.getScientificName() or 'unknown',
-                                                               self.outputVCF.getAssembly() or 'unknown'))
-            if not self.filterCalls.get():
-                summary.append('Both VCF outputs refer to the same unfiltered result.')
-            else:
-                summary.append('FilterMutectCalls annotates candidates; failed records remain in the output.')
-            summary.append('Reference sequence identity and VCF REF alleles for external resources: not checked.')
-            summary.append('Technical checks do not establish that tumor and normal are biologically matched.')
-            summary.append('Contamination and orientation-bias models are not calculated in this protocol.')
-        for enabled, pointer, index, stem, option in self._resourceInputs():
-            if enabled.get():
-                try:
-                    vcf = self._getSelectedResource(pointer, index)
-                    summary.append('{} resource: {} (source: {}, release: {})'.format(
-                        stem, vcf.getFileName(), vcf.getSource() or 'unknown', vcf.getRelease() or 'unknown'))
-                except RuntimeError:
-                    summary.append('{} resource: unavailable'.format(stem))
-            else:
+            summary.extend(self._outputSummary())
+        summary.extend(self._resourceSummary())
+        return summary
+
+    def _outputSummary(self):
+        output = self.outputVCF
+        summary = ['Tumor sample: {}'.format(output.getTumorSample())]
+        if output.getNormalSample():
+            summary.append('Normal sample: {}'.format(output.getNormalSample()))
+        summary.extend(['Output VCF: {}'.format(output.getFileName()),
+                        'Original Mutect2 candidates: {}'.format(self._getUnfilteredVcf())])
+        if self.variantType.get() != 0:
+            summary.append('Unfiltered selected records: {}'.format(self.outputUnfilteredVCF.getFileName()))
+        if self.filterCalls.get():
+            filterNote = 'FilterMutectCalls annotates candidates; failed records remain in the output.'
+        else:
+            filterNote = 'Both VCF outputs refer to the same unfiltered result.'
+        summary.extend([
+            'Index: {}'.format(output.getIndexFile() or 'not available'),
+            'Species: {}; assembly: {}'.format(output.getScientificName() or 'unknown',
+                                               output.getAssembly() or 'unknown'),
+            filterNote,
+            'Reference sequence identity and VCF REF alleles for external resources: not checked.',
+            'Technical checks do not establish that tumor and normal are biologically matched.',
+            'Contamination and orientation-bias models are not calculated in this protocol.'])
+        return summary
+
+    def _resourceSummary(self):
+        summary = []
+        for enabled, pointer, index, stem, _option in self._resourceInputs():
+            if not enabled.get():
                 summary.append('{} resource: not requested'.format(stem))
+                continue
+            try:
+                vcf = self._getSelectedResource(pointer, index)
+                summary.append('{} resource: {} (source: {}, release: {})'.format(
+                    stem, vcf.getFileName(), vcf.getSource() or 'unknown', vcf.getRelease() or 'unknown'))
+            except RuntimeError:
+                summary.append('{} resource: unavailable'.format(stem))
         return summary
 
     def _methods(self):

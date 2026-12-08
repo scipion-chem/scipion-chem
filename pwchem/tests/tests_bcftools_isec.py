@@ -28,6 +28,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from pwchem import Plugin
+from pwchem.constants import RNASEQ_DIC
 from pwchem.objects import VCFFile
 from pwchem.protocols import ProtBCFToolsIsec
 
@@ -36,10 +38,27 @@ class TestBCFToolsIsec(unittest.TestCase):
     """Check VCF compatibility, partition provenance and real isec if available.
 
     Synthetic VCFs isolate allele matching and genotype provenance without
-    downloading a genome. Set RNASEQ_TEST_BIN to the RNA-seq bin directory
-    for the external-tool test; other cases exercise validation and output
-    wiring without pretending to execute bcftools.
+    downloading a genome. bcftools is taken from RNASEQ_TEST_BIN, the RNA-seq
+    environment or PATH; other cases exercise validation and output wiring
+    without executing bcftools.
     """
+
+    @classmethod
+    def setUpClass(cls):
+        searchPath = os.pathsep.join(filter(None, (
+            os.environ.get('RNASEQ_TEST_BIN'), Plugin.getEnvPath(RNASEQ_DIC, 'bin'), os.environ.get('PATH'))))
+        cls.bcftools = shutil.which('bcftools', path=searchPath)
+
+    def runIsec(self):
+        """Run compareStep calling the real bcftools binary."""
+        if not self.bcftools:
+            self.skipTest('bcftools not available; install the RNA-seq environment or set RNASEQ_TEST_BIN.')
+
+        def run(program, args):
+            subprocess.run([self.bcftools] + [str(arg) for arg in args], check=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        with patch.object(self.protocol, 'runTool', side_effect=run):
+            self.protocol.compareStep()
 
     def setUp(self):
         self.work = tempfile.TemporaryDirectory(prefix='test_isec_')
@@ -100,9 +119,6 @@ class TestBCFToolsIsec(unittest.TestCase):
         self.assertTrue(any('different VCF' in message for message in self.protocol._validate()))
 
     def testMultiallelicDuplicatesAndIndels(self):
-        binary = shutil.which('bcftools', path=os.environ.get('RNASEQ_TEST_BIN', os.environ.get('PATH')))
-        if not binary:
-            self.skipTest('bcftools not available; set RNASEQ_TEST_BIN.')
         records = [
             ['1\t10\t.\tA\tC,G\t.\tPASS\t.', '1\t20\t.\tA\tC\t.\tPASS\t.',
              '1\t20\t.\tA\tC\t.\tPASS\t.', '1\t30\t.\tAA\tA\t.\tPASS\t.'],
@@ -113,11 +129,7 @@ class TestBCFToolsIsec(unittest.TestCase):
                 handle.write('##fileformat=VCFv4.2\n##contig=<ID=1,length=100>\n'
                              '#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n')
                 handle.write('\n'.join(rows) + '\n')
-        def run(program, args):
-            subprocess.run([binary] + [str(arg) for arg in args], check=True,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        with patch.object(self.protocol, 'runTool', side_effect=run):
-            self.protocol.compareStep()
+        self.runIsec()
         partitions = []
         for filename in ('0000.vcf', '0001.vcf', '0002.vcf', '0003.vcf'):
             with open(self.protocol._getExtraPath('partitions', filename)) as handle:
@@ -130,18 +142,11 @@ class TestBCFToolsIsec(unittest.TestCase):
         self.assertIn('31', [row[1] for row in partitions[1]])
 
     def testRealAlleleIntersection(self):
-        binary = shutil.which('bcftools', path=os.environ.get('RNASEQ_TEST_BIN', os.environ.get('PATH')))
-        if not binary:
-            self.skipTest('bcftools not available; set RNASEQ_TEST_BIN.')
-        def run(program, args):
-            subprocess.run([binary] + [str(arg) for arg in args], check=True,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         originals = []
         for obj in self.inputs:
             with open(obj.getFileName(), 'rb') as handle:
                 originals.append(handle.read())
-        with patch.object(self.protocol, 'runTool', side_effect=run):
-            self.protocol.compareStep()
+        self.runIsec()
         for obj, original in zip(self.inputs, originals):
             with open(obj.getFileName(), 'rb') as handle:
                 self.assertEqual(handle.read(), original)

@@ -35,7 +35,7 @@ from pyworkflow.protocol.params import BooleanParam, PointerParam, IntParam
 from pwchem import Plugin
 from pwchem.constants import RNASEQ_DIC
 from pwchem.objects import FastqFile
-from pwchem.utils.utilsRNA import getFastqStats, getPairedFastqStats, runFastqc
+from pwchem.utils.utilsRNA import FASTQ_HEAD_RECORDS, checkFastqHead, runFastqc
 
 
 class ProtFastpFilter(EMProtocol):
@@ -45,8 +45,9 @@ class ProtFastpFilter(EMProtocol):
     threads and fastp quality and adapter defaults. Optional gzip output is
     disabled by default. Input files are never modified. The output FastqFile
     retains the number of reads for single-end data or pairs for paired-end
-    data and has a source relation to its input. Output FASTQs are validated
-    in streaming mode, including mate order, and compared with the fastp JSON.
+    data and has a source relation to its input. Read counts and mean lengths
+    come from the fastp JSON report; the first output records are checked
+    (format and mate order) without parsing the whole files again.
 
     HTML and JSON reports are generated on each run. Optional FastQC runs on
     filtered reads; it is skipped if none remain. Empty output and the fastp
@@ -57,6 +58,7 @@ class ProtFastpFilter(EMProtocol):
     _label = 'fastp filter'
 
     def _defineParams(self, form):
+        # Two tabs: inputs/outputs and filtering; defaults reproduce the CARVER command.
         form.addSection(label='Input')
 
         form.addParam('inputFastq', PointerParam,
@@ -64,51 +66,52 @@ class ProtFastpFilter(EMProtocol):
                       label='Input FASTQ: ',
                       help='Input FASTQ dataset to be filtered.')
 
-        form.addSection(label='Quality filtering')
+        group = form.addGroup('Output')
+        group.addParam('compressOutput', BooleanParam, default=False,
+                       label='Compress output FASTQ (gzip): ')
+        group.addParam('runFastqc', BooleanParam, default=False,
+                       label='Run FastQC: ', help='Execute FastQC on the filtered FASTQ files.')
 
-        form.addParam('lengthRequired', IntParam,
-                      default=40,
-                      label='Minimum read length: ',
-                      help='Reads shorter than this value will be discarded. '
-                           'Corresponds to fastp option -l / --length_required.')
+        form.addSection(label='Filtering')
 
-        form.addParam('qualifiedQualityPhred', IntParam,
-                      default=15,
-                      label='Qualified quality phred: ',
-                      help='Minimum base quality considered qualified. '
-                           'Corresponds to fastp option -q / --qualified_quality_phred.')
+        group = form.addGroup('Quality filtering')
+        group.addParam('lengthRequired', IntParam,
+                       default=40,
+                       label='Minimum read length: ',
+                       help='Reads shorter than this value will be discarded. '
+                            'Corresponds to fastp option -l / --length_required.')
 
-        form.addParam('unqualifiedPercentLimit', IntParam,
-                      default=40,
-                      label='Unqualified percent limit: ',
-                      help='Maximum percentage of unqualified bases allowed per read. '
-                           'Corresponds to fastp option -u / --unqualified_percent_limit.')
+        group.addParam('qualifiedQualityPhred', IntParam,
+                       default=15,
+                       label='Qualified quality phred: ',
+                       help='Minimum base quality considered qualified. '
+                            'Corresponds to fastp option -q / --qualified_quality_phred.')
 
-        form.addParam('nBaseLimit', IntParam,
-                      default=5,
-                      label='N base limit: ',
-                      help='Reads with more N bases than this value will be discarded. '
-                           'Corresponds to fastp option -n / --n_base_limit.')
+        group.addParam('unqualifiedPercentLimit', IntParam,
+                       default=40,
+                       label='Unqualified percent limit: ',
+                       help='Maximum percentage of unqualified bases allowed per read. '
+                            'Corresponds to fastp option -u / --unqualified_percent_limit.')
 
-        form.addParam('averageQual', IntParam,
-                      default=0,
-                      label='Average quality: ',
-                      help='Reads with average quality below this value will be discarded. '
-                           'Corresponds to fastp option -e / --average_qual.')
+        group.addParam('nBaseLimit', IntParam,
+                       default=5,
+                       label='N base limit: ',
+                       help='Reads with more N bases than this value will be discarded. '
+                            'Corresponds to fastp option -n / --n_base_limit.')
 
-        form.addSection(label='Adapter trimming')
-        form.addParam('disableAdapterTrimming', BooleanParam,
-                      default=False,
-                      label='Disable adapter trimming: ',
-                      help='Disable fastp adapter trimming. '
-                           'Corresponds to fastp option -A / --disable_adapter_trimming.')
+        group.addParam('averageQual', IntParam,
+                       default=0,
+                       label='Average quality: ',
+                       help='Reads with average quality below this value will be discarded. '
+                            'Corresponds to fastp option -e / --average_qual.')
 
-        form.addSection(label='Output')
-        form.addParam('compressOutput', BooleanParam, default=False,
-                      label='Compress output FASTQ (gzip): ')
-        form.addSection(label='Quality control')
-        form.addParam('runFastqc', BooleanParam, default=False,
-                      label='Run FastQC: ', help='Execute FastQC on the filtered FASTQ files.')
+        group = form.addGroup('Adapter trimming')
+        group.addParam('disableAdapterTrimming', BooleanParam,
+                       default=False,
+                       label='Disable adapter trimming: ',
+                       help='Disable fastp adapter trimming. '
+                            'Corresponds to fastp option -A / --disable_adapter_trimming.')
+
         form.addParallelSection(threads=4, mpi=0)
 
     def _insertAllSteps(self):
@@ -206,28 +209,35 @@ class ProtFastpFilter(EMProtocol):
             if not os.path.isfile(path) or os.path.getsize(path) == 0:
                 raise RuntimeError(f'fastp report is missing or empty: {path}')
 
-        stats = getPairedFastqStats(*outputFiles) if len(outputFiles) == 2 else [getFastqStats(outputFiles[0])]
-        numReads, readLength = stats[0]
-        if len(stats) == 2:
-            _, readLength2 = stats[1]
-            readLength = int(round((readLength + readLength2) / 2))
-
-        self._validateFastpReadCount(reportJson, numReads * len(outputFiles))
+        summary = self._readFastpSummary(reportJson)
+        totalReads = summary['total_reads']
+        if totalReads % len(outputFiles):
+            raise RuntimeError('fastp reported {} reads, not a whole number of pairs: {}'.format(
+                totalReads, reportJson))
+        numReads = totalReads // len(outputFiles)
+        if len(outputFiles) == 2:
+            readLength = int(round((summary.get('read1_mean_length', 0) + summary.get('read2_mean_length', 0)) / 2))
+        else:
+            readLength = int(round(summary['total_bases'] / totalReads)) if totalReads else 0
+        # Quick check that the files are readable FASTQ and that mates are in order.
+        checked = checkFastqHead(*outputFiles)
+        if checked != min(numReads, FASTQ_HEAD_RECORDS):
+            raise RuntimeError('Filtered FASTQ does not match the fastp report: {} reads checked, '
+                               '{} reported.'.format(checked, numReads))
         return numReads, readLength
 
     @staticmethod
-    def _validateFastpReadCount(reportJson, expectedReads):
+    def _readFastpSummary(reportJson):
+        """Return the validated 'after_filtering' summary of the fastp JSON report."""
         try:
             with open(reportJson) as handle:
-                report = json.load(handle)
-            reportedReads = report['summary']['after_filtering']['total_reads']
-            if type(reportedReads) is not int or reportedReads < 0:
-                raise ValueError('Invalid total_reads value')
+                summary = json.load(handle)['summary']['after_filtering']
+            for key in ('total_reads', 'total_bases'):
+                if type(summary[key]) is not int or summary[key] < 0:
+                    raise ValueError('Invalid {} value'.format(key))
         except (OSError, ValueError, KeyError, TypeError) as error:
             raise RuntimeError(f'Invalid fastp JSON report: {reportJson}') from error
-        if reportedReads != expectedReads:
-            raise RuntimeError('Filtered FASTQ read count does not match the fastp report: '
-                               f'files={expectedReads}, report={reportedReads}')
+        return summary
 
     def _runFastqc(self, outputFastq):
         if not outputFastq.supportsFastQC():
@@ -291,34 +301,47 @@ class ProtFastpFilter(EMProtocol):
         if obj is None:
             return ['Output FASTQ not available yet.', 'FastQC: {}'.format(self._getFastqcStatus())]
         paired = obj.isPaired()
-        unit = 'read pairs' if paired else 'reads'
         result = ['Sample name: {}'.format(obj.getSampleName()),
                   'Sequencing type: {}'.format('paired-end' if paired else 'single-end'),
                   'Output compression: {}'.format('gzip' if obj.isCompressed() else 'none')]
         try:
             with open(obj.getFastpJson()) as handle:
                 data = json.load(handle)['summary']
-            before, after = data['before_filtering'], data['after_filtering']
-            n1, n2 = before.get('total_reads'), after.get('total_reads')
-            if isinstance(n1, int) and isinstance(n2, int) and (not paired or (n1 % 2 == n2 % 2 == 0)):
-                divisor = 2 if paired else 1
-                result.extend(['Input {}: {}'.format(unit, n1 // divisor),
-                               'Retained {}: {}'.format(unit, n2 // divisor),
-                               'Discarded {}: {}'.format(unit, (n1 - n2) // divisor),
-                               'Retention: {}'.format('{:.2f}%'.format(100 * n2 / n1) if n1 else 'unavailable')])
-            for label, key in [('Q20', 'q20_rate'), ('Q30', 'q30_rate'), ('GC content', 'gc_content')]:
-                def fmt(value):
-                    return '{:.2f}%'.format(value * 100) if isinstance(value, (int, float)) else 'unavailable'
-                result.append('{} before / after: {} / {}'.format(
-                    label, fmt(before.get(key)) if n1 else 'unavailable',
-                    fmt(after.get(key)) if n2 else 'unavailable'))
-            for label, values in [('before', before), ('after', after)]:
-                bases, count = values.get('total_bases'), values.get('total_reads')
-                length = '{:.2f} bp'.format(bases / count) if isinstance(bases, (int, float)) and count else 'unavailable'
-                result.append('Mean read length {}: {}'.format(label, length))
+            result.extend(self._fastpStatisticsSummary(data['before_filtering'], data['after_filtering'], paired))
         except (OSError, ValueError, KeyError, TypeError):
             result.append('fastp statistics unavailable')
         result.append('FastQC: {}'.format(self._getFastqcStatus()))
+        return result
+
+    @staticmethod
+    def _formatRate(value):
+        return '{:.2f}%'.format(value * 100) if isinstance(value, (int, float)) else 'unavailable'
+
+    @staticmethod
+    def _readCountSummary(n1, n2, paired):
+        if not isinstance(n1, int) or not isinstance(n2, int) or (paired and (n1 % 2 or n2 % 2)):
+            return []
+        unit = 'read pairs' if paired else 'reads'
+        divisor = 2 if paired else 1
+        return ['Input {}: {}'.format(unit, n1 // divisor),
+                'Retained {}: {}'.format(unit, n2 // divisor),
+                'Discarded {}: {}'.format(unit, (n1 - n2) // divisor),
+                'Retention: {}'.format('{:.2f}%'.format(100 * n2 / n1) if n1 else 'unavailable')]
+
+    @classmethod
+    def _fastpStatisticsSummary(cls, before, after, paired):
+        n1, n2 = before.get('total_reads'), after.get('total_reads')
+        result = cls._readCountSummary(n1, n2, paired)
+        # Rates of a stage without reads are not meaningful.
+        rateBefore = before if n1 else {}
+        rateAfter = after if n2 else {}
+        for label, key in [('Q20', 'q20_rate'), ('Q30', 'q30_rate'), ('GC content', 'gc_content')]:
+            result.append('{} before / after: {} / {}'.format(
+                label, cls._formatRate(rateBefore.get(key)), cls._formatRate(rateAfter.get(key))))
+        for label, values in [('before', before), ('after', after)]:
+            bases, count = values.get('total_bases'), values.get('total_reads')
+            length = '{:.2f} bp'.format(bases / count) if isinstance(bases, (int, float)) and count else 'unavailable'
+            result.append('Mean read length {}: {}'.format(label, length))
         return result
 
     def _getFastqcStatus(self):

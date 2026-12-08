@@ -29,12 +29,12 @@ import os
 
 from pyworkflow.protocol.params import (
     BooleanParam,
-    IntParam,
-    PointerParam
+    PointerParam,
+    StringParam
 )
 from pwem.protocols import EMProtocol
 
-from pwchem.utils.utilsRNA import GATKPreparationMixin
+from pwchem.utils.utilsRNA import GATKPreparationMixin, findSetItem
 
 
 class ProtGATK(GATKPreparationMixin, EMProtocol):
@@ -224,11 +224,10 @@ class ProtGATK(GATKPreparationMixin, EMProtocol):
         If the set contains multiple VCF files, one is selected using
         ``vcfIndex``.
 
-    vcfIndex : int
-        Zero-based index of the ``VCFFile`` selected from ``knownSites``.
-
-        The associated wizard can be used to select the desired VCF from
-        the input set.
+    vcfIndex : str
+        Name of the ``VCFFile`` selected from ``knownSites``, chosen with
+        the associated wizard. A zero-based number is also accepted, and
+        it can be left empty when the set contains a single VCF.
 
         The index must correspond to an existing element in the
         ``SetOfVCFFiles``.
@@ -473,13 +472,12 @@ class ProtGATK(GATKPreparationMixin, EMProtocol):
 
         form.addParam(
             'vcfIndex',
-            IntParam,
-            default=0,
+            StringParam,
             label='Known-sites VCF: ',
             condition='baseRecalibrator',
             help=(
-                'VCFFile selected from the input SetOfVCFFiles. '
-                'Use the associated wizard to select the VCF.'
+                'VCF of the input set. Click the wand icon to choose it from the list of '
+                'VCF names; it can be left empty when the set contains a single VCF.'
             )
         )
 
@@ -543,8 +541,12 @@ class ProtGATK(GATKPreparationMixin, EMProtocol):
         inputBam = self._getPreparedBam()
         self.validateBamFile(inputBam)
         self.clearBamOutput(self._getSplitBam())
+        # As in the reference pipeline, keep GATK temporary files in the
+        # protocol directory instead of the system temporary directory.
+        tmpDir = self._getTmpPath()
+        os.makedirs(tmpDir, exist_ok=True)
         self.runTool('gatk', ['SplitNCigarReads', '-R', self.getPreparedReference(),
-                               '-I', inputBam, '-O', self._getSplitBam()])
+                               '-I', inputBam, '-O', self._getSplitBam(), '--tmp-dir', tmpDir])
         self.validateBamFile(self._getSplitBam())
 
     def baseRecalibratorStep(self):
@@ -633,31 +635,7 @@ class ProtGATK(GATKPreparationMixin, EMProtocol):
 
     def _getSelectedVCF(self):
         """Return the VCFFile selected from the input SetOfVCFFiles."""
-
-        vcfSet = self.knownSites.get()
-
-        if vcfSet is None:
-            raise RuntimeError('No SetOfVCFFiles selected.')
-
-        if vcfSet.getSize() == 0:
-            raise RuntimeError('The selected SetOfVCFFiles is empty.')
-
-        index = self.vcfIndex.get()
-
-        if index is None or index < 0 or index >= vcfSet.getSize():
-            raise RuntimeError(
-                'VCF index {} is out of range for a SetOfVCFFiles '
-                'containing {} VCF(s).'.format(
-                    index,
-                    vcfSet.getSize()
-                )
-            )
-
-        for currentIndex, vcfFile in enumerate(vcfSet):
-            if currentIndex == index:
-                return vcfFile.clone()
-
-        raise RuntimeError('The selected VCF could not be retrieved.')
+        return findSetItem(self.knownSites.get(), self.vcfIndex.get(), 'known-sites VCF')[1]
 
     def _getKnownSitesFile(self):
         """Return the path of the selected known-sites VCF."""
@@ -792,7 +770,10 @@ class ProtGATK(GATKPreparationMixin, EMProtocol):
 
         summary.append('Available known-sites VCFs:')
 
-        selectedIndex = self.vcfIndex.get()
+        try:
+            selectedIndex = findSetItem(vcfSet, self.vcfIndex.get(), 'known-sites VCF')[0]
+        except RuntimeError:
+            selectedIndex = None
 
         for index, vcfFile in enumerate(vcfSet):
             marker = (
@@ -828,19 +809,19 @@ class ProtGATK(GATKPreparationMixin, EMProtocol):
         if not hasattr(self, 'outputAlignment'):
             return summary
 
-        summary.append('Output BAM: {}'.format(self.outputAlignment.getFileName()))
-        summary.append('Output index: {}'.format(self.outputAlignment.getIndexFile() or 'not available'))
-        summary.append('Completed operations: {}'.format(operations))
+        summary.extend(['Output BAM: {}'.format(self.outputAlignment.getFileName()),
+                        'Output index: {}'.format(self.outputAlignment.getIndexFile() or 'not available'),
+                        'Completed operations: {}'.format(operations)])
         if self.splitNCigarReads.get():
             summary.append('SplitNCigarReads can alter splicing information used for transcript quantification.')
 
         if self.baseRecalibrator.get():
-            summary.append('Known-sites VCF: {}'.format(self._getKnownSitesFile()))
-
-            summary.append('Recalibration table: {}'.format(self._getRecalibrationTable()))
-            summary.append('BQSR model calculated; {}'.format(
-                'recalibration applied' if self.applyBQSR.get() else 'recalibration not applied'))
-            summary.append('Reference sequence identity and VCF REF alleles: not checked.')
+            summary.extend([
+                'Known-sites VCF: {}'.format(self._getKnownSitesFile()),
+                'Recalibration table: {}'.format(self._getRecalibrationTable()),
+                'BQSR model calculated; {}'.format(
+                    'recalibration applied' if self.applyBQSR.get() else 'recalibration not applied'),
+                'Reference sequence identity and VCF REF alleles: not checked.'])
         else:
             summary.append('BQSR: not requested.')
 

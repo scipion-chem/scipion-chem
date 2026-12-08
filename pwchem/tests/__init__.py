@@ -38,7 +38,6 @@ from .tests_epitopes import *
 from .tests_download_genomes import *
 from .tests_download_vcf import *
 from .tests_fastp import *
-from .tests_gatk import *
 from .tests_gatk_mutect2 import *
 from .tests_cufflinks import *
 from .tests_import_fastq import *

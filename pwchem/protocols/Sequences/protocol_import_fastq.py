@@ -29,7 +29,7 @@ import os
 from pwem.protocols import EMProtocol
 from pyworkflow.protocol.params import BooleanParam, FileParam, StringParam
 from pwchem.objects import FastqFile
-from pwchem.utils.utilsRNA import getFastqStats, getPairedFastqStats, runFastqc
+from pwchem.utils.utilsRNA import checkFastqHead, countFastqRecords, readFastqcStats, runFastqc
 
 
 class ProtImportFastq(EMProtocol):
@@ -37,15 +37,18 @@ class ProtImportFastq(EMProtocol):
 
     Original files are referenced by absolute path and are not modified. Inputs
     must contain nonempty four-line FASTQ records, plain or gzip compressed.
-    Paired files must use the same compression and contain synchronized reads
-    in the same order. Common /1, /2 and Illumina CASAVA mate markers are
-    recognized and explicit markers must match the corresponding input.
+    Paired files must use the same compression and the same number of reads.
+    The format and the mate identifiers (/1, /2 and Illumina CASAVA markers)
+    are checked on the first 10,000 records; the whole files are not parsed in
+    Python, and the aligner rejects later inconsistencies.
 
     The stored count is the number of reads for single-end data and read pairs
-    for paired-end data, preserving downstream compatibility. Mean length is
-    the rounded file mean, or the rounded mean of both file means for pairs.
-    FastQC runs by default and can be disabled. Its HTML and ZIP results are
-    retained per input; execution requires the configured RNA-seq environment.
+    for paired-end data, preserving downstream compatibility. With FastQC (the
+    default) counts and mean length come from its reports, and R1/R2 are
+    analysed in parallel. Without FastQC, reads are counted from line counts
+    and the mean length is estimated from the first records. FastQC HTML and
+    ZIP results are retained per input; execution requires the configured
+    RNA-seq environment.
     """
 
     _label = 'import fastq'
@@ -76,7 +79,8 @@ class ProtImportFastq(EMProtocol):
         form.addParam('runFastqc', BooleanParam,
                       default=True,
                       label='Run FastQC: ',
-                      help='Execute FastQC and generate HTML reports.')
+                      help='Execute FastQC and generate HTML reports. Read counts and mean length are '
+                           'taken from its results; if disabled they are obtained by counting lines.')
 
     def _insertAllSteps(self):
         self._insertFunctionStep(self.importStep)
@@ -93,17 +97,10 @@ class ProtImportFastq(EMProtocol):
             raise RuntimeError('Invalid FASTQ inputs: ' + '; '.join(errors))
 
         files = self._getInputFiles()
-        stats = getPairedFastqStats(*files) if len(files) == 2 else [getFastqStats(files[0])]
-        for path, (numReads, _) in zip(files, stats):
-            if numReads == 0:
-                raise RuntimeError('FASTQ contains no reads: {}'.format(path))
-        numReads, readLength = stats[0]
-        if len(stats) == 2:
-            numReads2, readLength2 = stats[1]
-            if numReads != numReads2:
-                raise RuntimeError('Paired FASTQ files have different number of reads: '
-                                   'R1={} R2={}'.format(numReads, numReads2))
-            readLength = int(round((readLength + readLength2) / 2))
+        # Quick check of format and mate synchronization before the long tools.
+        checkFastqHead(*files)
+        htmlFiles = self._runFastqc() if self.runFastqc.get() else None
+        numReads, readLength = self._getReadStatistics(files, htmlFiles)
 
         sampleName = (self.sampleName.get() or '').strip() or self._getDefaultSampleName(files[0])
         fastq = FastqFile()
@@ -118,8 +115,7 @@ class ProtImportFastq(EMProtocol):
         if len(files) == 2:
             fastq.setFileName2(files[1])
 
-        if self.runFastqc.get():
-            htmlFiles = self._runFastqc()
+        if htmlFiles:
             if self.isPaired.get():
                 fastq.setFastqcHtmlR1(htmlFiles[0])
                 fastq.setFastqcHtmlR2(htmlFiles[1])
@@ -130,6 +126,25 @@ class ProtImportFastq(EMProtocol):
 
     def _runFastqc(self):
         return runFastqc(self, self._getInputFiles())
+
+    @staticmethod
+    def _getReadStatistics(files, htmlFiles=None):
+        """Return (reads, mean length) from FastQC reports or by counting records."""
+        if htmlFiles:
+            stats = [readFastqcStats(html) for html in htmlFiles]
+        else:
+            stats = [countFastqRecords(path) for path in files]
+        for path, (numReads, _) in zip(files, stats):
+            if numReads == 0:
+                raise RuntimeError('FASTQ contains no reads: {}'.format(path))
+        numReads, readLength = stats[0]
+        if len(stats) == 2:
+            numReads2, readLength2 = stats[1]
+            if numReads != numReads2:
+                raise RuntimeError('Paired FASTQ files have different number of reads: '
+                                   'R1={} R2={}'.format(numReads, numReads2))
+            readLength = int(round((readLength + readLength2) / 2))
+        return numReads, readLength
 
     @staticmethod
     def _getDefaultSampleName(fn):
@@ -193,9 +208,9 @@ class ProtImportFastq(EMProtocol):
             )
 
         if fastq.isPaired():
-            summary.append(f'Total reads: {2 * fastq.getNumReads()}')
-            summary.append(f'Read 2: {fastq.getFileName2()}')
-            summary.append('Sequencing type: paired-end')
+            summary.extend([f'Total reads: {2 * fastq.getNumReads()}',
+                            f'Read 2: {fastq.getFileName2()}',
+                            'Sequencing type: paired-end'])
         else:
             summary.append('Sequencing type: single-end')
 

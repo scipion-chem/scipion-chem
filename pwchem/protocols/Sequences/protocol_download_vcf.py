@@ -23,16 +23,17 @@
 # *  e-mail address 'scipion@cnb.csic.es'
 # *
 # **************************************************************************
-import gzip
 import csv
-from contextlib import ExitStack
+import gzip
 import http.client
 import json
 import os
 import re
 import shlex
-import zlib
 import shutil
+import subprocess
+import time
+import zlib
 import urllib.error
 import urllib.request
 from urllib.parse import urlparse
@@ -293,12 +294,13 @@ class ProtDownloadVCF(GenomicResourceMixin, EMProtocol):
         form.addSection(label='Download options')
 
         form.addParam('overwrite', BooleanParam, default=False, label='Overwrite existing files: ')
-        form.addParam('repairMalformedRecords', BooleanParam, default=False,
-                      label='Repair malformed records:', expertLevel=1,
-                      help='Explicitly exclude malformed records and retain the original and an exclusion report. '
-                           'By default malformed VCFs stop the download.')
+        form.addParam('repairMalformedRecords', BooleanParam, default=True,
+                      label='Repair malformed records:',
+                      help='Exclude records that GATK cannot read (REF not made of A/C/G/T/N bases, e.g. '
+                           'Ensembl rs1553632783 with REF <W>), keeping the original file and an '
+                           'exclusion report (.excluded.tsv). If disabled, such records stop the download.')
 
-        form.addParallelSection(threads=1, mpi=0)
+        form.addParallelSection(threads=4, mpi=0)
 
     # =====================================================================
     # Steps
@@ -520,36 +522,7 @@ class ProtDownloadVCF(GenomicResourceMixin, EMProtocol):
 
         for info in vcfInfo:
             try:
-                assemblyRequest = str(info.get('assemblyRequest', 'Latest')).strip()
-
-                isLatest = assemblyRequest.lower() == 'latest'
-
-                isHuman = self._normaliseEvaName(info['scientificName']) == 'homosapiens'
-
-                if isLatest and not isHuman:
-                    info['accession'] = None
-                    info['assembly'] = 'Latest'
-                    continue
-
-                if info.get('accession') is None:
-                    info['accession'] = (
-                        self._getNcbiReferenceAccession(info['ncbiTaxon'])
-                    )
-
-                info['assembly'] = self._getNcbiAssemblyName(info['accession'])
-                report = self._getNcbiAssemblyReport(info['accession'])
-                assemblyInfo = report.get('assemblyInfo') or report.get('assembly_info') or {}
-                status = str(assemblyInfo.get('assemblyStatus') or assemblyInfo.get('assembly_status') or '').lower()
-                if status in ('suppressed', 'retired'):
-                    raise RuntimeError('NCBI assembly {} is {}.'.format(info['accession'], status))
-                info['taxonomyId'] = self.validateNcbiOrganism(info['scientificName'], report.get('organism') or {})
-                paired = assemblyInfo.get('pairedAssembly') or assemblyInfo.get('paired_assembly') or {}
-                info['compatibleAccessions'] = [info['accession']]
-                different = paired.get('refseqGenbankAreDifferent',
-                                       paired.get('refseq_genbank_are_different'))
-                if paired.get('accession') and different is False:
-                    info['compatibleAccessions'].append(paired['accession'])
-
+                self._resolveNcbiAssembly(info)
             except (RuntimeError, ValueError, OSError) as error:
                 info['error'] = str(error)
                 info['vcfFile'] = None
@@ -559,8 +532,37 @@ class ProtDownloadVCF(GenomicResourceMixin, EMProtocol):
                     'Could not resolve NCBI data for {}: {}'.format(info['scientificName'], error)
                 )
 
+    def _resolveNcbiAssembly(self, info):
+        """Fill accession, assembly name, taxonomy and compatible accessions of one species."""
+        assemblyRequest = str(info.get('assemblyRequest', 'Latest')).strip()
+        isLatest = assemblyRequest.lower() == 'latest'
+        isHuman = self._normaliseEvaName(info['scientificName']) == 'homosapiens'
+        if isLatest and not isHuman:
+            info['accession'] = None
+            info['assembly'] = 'Latest'
+            return
+
+        if info.get('accession') is None:
+            info['accession'] = self._getNcbiReferenceAccession(info['ncbiTaxon'])
+
+        info['assembly'] = self._getNcbiAssemblyName(info['accession'])
+        report = self._getNcbiAssemblyReport(info['accession'])
+        assemblyInfo = report.get('assemblyInfo') or report.get('assembly_info') or {}
+        status = str(assemblyInfo.get('assemblyStatus') or assemblyInfo.get('assembly_status') or '').lower()
+        if status in ('suppressed', 'retired'):
+            raise RuntimeError('NCBI assembly {} is {}.'.format(info['accession'], status))
+        info['taxonomyId'] = self.validateNcbiOrganism(info['scientificName'], report.get('organism') or {})
+        info['compatibleAccessions'] = [info['accession']] + self._pairedAccessions(assemblyInfo)
+
+    @staticmethod
+    def _pairedAccessions(assemblyInfo):
+        """Return the paired RefSeq/GenBank accession when NCBI states it is identical."""
+        paired = assemblyInfo.get('pairedAssembly') or assemblyInfo.get('paired_assembly') or {}
+        different = paired.get('refseqGenbankAreDifferent', paired.get('refseq_genbank_are_different'))
+        return [paired['accession']] if paired.get('accession') and different is False else []
+
     def _getNcbiReferenceAccession(self, taxon):
-        """Return the newest NCBI assembly, preferring RefSeq.
+        """Return the NCBI reference assembly (newest if none), preferring RefSeq.
 
         dbSNP VCF availability is checked later. Resolving a GenBank
         assembly here therefore does not imply that dbSNP provides a VCF
@@ -579,19 +581,7 @@ class ProtDownloadVCF(GenomicResourceMixin, EMProtocol):
                 'assembly for {}.'.format(taxon)
             )
 
-        def getReleaseDate(report):
-            assemblyInfo = report.get('assemblyInfo') or report.get('assembly_info') or {}
-
-            return (
-                assemblyInfo.get('releaseDate')
-                or assemblyInfo.get('release_date')
-                or assemblyInfo.get('submissionDate')
-                or assemblyInfo.get('submission_date')
-                or ''
-            )
-
-        latestReport = max(reports, key=lambda report: (getReleaseDate(report),
-                           report.get('accession') or report.get('currentAccession') or ''))
+        latestReport = self.selectNcbiAssembly(reports)
 
         accession = (
             latestReport.get('accession')
@@ -720,8 +710,9 @@ class ProtDownloadVCF(GenomicResourceMixin, EMProtocol):
         temporaryVCF = outputVCF + '.tmp.vcf.gz'
 
         arguments = (
-            'concat -a -Oz -o {} {}'
+            'concat -a --threads {} -Oz -o {} {}'
         ).format(
+            self._getThreads(),
             shlex.quote(temporaryVCF),
             ' '.join(shlex.quote(path) for path in chromosomeVCFs)
         )
@@ -736,7 +727,9 @@ class ProtDownloadVCF(GenomicResourceMixin, EMProtocol):
                     'bcftools did not generate the combined VCF.'
                 )
 
-            self._validateVCFRecords(temporaryVCF)
+            # Chromosome files were already validated; check only the header
+            # of the concatenation instead of parsing every record again.
+            self._validateVCFHeader(temporaryVCF)
 
             # Replace the old output only after successful concatenation.
             self._removeLocalVCFIndexes(outputVCF)
@@ -892,98 +885,72 @@ class ProtDownloadVCF(GenomicResourceMixin, EMProtocol):
 
         return None
 
+    EXCLUDED_VCF_WORDS = ('incl_consequences', 'phenotype', 'somatic', 'structural')
+    CHROMOSOME_NAME = r'\d+|X|Y|MT'
+
+    def _remoteVCFCandidates(self, html, url):
+        candidates = sorted({
+            filename for filename in re.findall(self.HREF_PATTERN, html)
+            if filename.endswith(self.VCF_GZ_SUFFIX)
+            and not any(word in filename.lower() for word in self.EXCLUDED_VCF_WORDS)
+        })
+        if not candidates:
+            raise RuntimeError('No suitable known-variant VCFs found in {}'.format(url))
+        return candidates
+
+    def _chromosomeVCFs(self, candidates, speciesName):
+        """Map chromosome name to its per-chromosome VCF filename."""
+        chromosomePattern = re.compile(
+            r'^' + re.escape(speciesName) + r'-chr(' + self.CHROMOSOME_NAME + r')\.vcf\.gz$', re.IGNORECASE)
+        chromosomeFiles = {}
+        for filename in candidates:
+            match = chromosomePattern.fullmatch(filename)
+            if not match:
+                continue
+            chromosome = match.group(1).upper()
+            if chromosome in chromosomeFiles:
+                raise RuntimeError('Duplicate chromosome VCF for {}.'.format(chromosome))
+            chromosomeFiles[chromosome] = filename
+        return chromosomeFiles
+
+    def _checkChromosomeCompleteness(self, chromosomeFiles, speciesName, scientificName, assembly):
+        data = self._requestJson(self.ENSEMBL_REST_ASSEMBLY_URL.format(speciesName),
+                                 'chromosomes for {}'.format(scientificName))
+        if assembly and data.get('assembly_name') != assembly:
+            raise RuntimeError('Cannot establish chromosome completeness: provider assembly {} differs from {}.'
+                               .format(data.get('assembly_name'), assembly))
+        required = {str(region['name']).upper() for region in data.get('top_level_region', [])
+                    if region.get('coord_system') == 'chromosome'
+                    and re.fullmatch(self.CHROMOSOME_NAME, str(region.get('name', '')), re.IGNORECASE)}
+        if not required:
+            raise RuntimeError('Cannot establish the expected chromosomes for {}.'.format(scientificName))
+        missing = required - set(chromosomeFiles)
+        if missing:
+            raise RuntimeError('Missing chromosome VCFs for {}: {}'.format(
+                scientificName, ', '.join(sorted(missing, key=self._naturalSortKey))))
+
     def _findVCFInRemoteDirectory(self, url, scientificName, assembly=None):
         """Select a complete VCF or a collection of chromosome VCFs."""
-
-        html = self._readRemoteDirectory(url)
-        matches = re.findall(self.HREF_PATTERN, html)
-
+        candidates = self._remoteVCFCandidates(self._readRemoteDirectory(url), url)
         speciesName = scientificName.lower().replace(' ', '_')
-
-        candidates = sorted({
-            filename for filename in matches
-            if filename.endswith(self.VCF_GZ_SUFFIX)
-               and 'incl_consequences' not in filename.lower()
-               and 'phenotype' not in filename.lower()
-               and 'somatic' not in filename.lower()
-               and 'structural' not in filename.lower()
-        })
-
-        if not candidates:
-            raise RuntimeError(
-                'No suitable known-variant VCFs found in {}'.format(url)
-            )
 
         combined = [
             name for name in candidates
             if name.lower() == speciesName + self.VCF_GZ_SUFFIX
-               or re.search(
-                r'(?:^|[._-])(?:all|toplevel|whole_genome)[._-]',
-                name.lower()
-            )
+            or re.search(r'(?:^|[._-])(?:all|toplevel|whole_genome)[._-]', name.lower())
         ]
-
         if len(combined) == 1:
-            return self._validateUrlComponent(
-                combined[0], 'Ensembl VCF filename'
-            )
-
+            return self._validateUrlComponent(combined[0], 'Ensembl VCF filename')
         if len(combined) > 1:
-            raise RuntimeError(
-                'Multiple combined VCFs found for {}.'.format(scientificName)
-            )
+            raise RuntimeError('Multiple combined VCFs found for {}.'.format(scientificName))
 
-        chromosomePattern = re.compile(
-            r'^' + re.escape(speciesName)
-            + r'-chr([0-9]+|X|Y|MT)\.vcf\.gz$',
-            re.IGNORECASE
-        )
+        chromosomeFiles = self._chromosomeVCFs(candidates, speciesName)
+        if not chromosomeFiles:
+            raise RuntimeError('Cannot select a complete reference VCF for {} in {}.'.format(scientificName, url))
+        self._checkChromosomeCompleteness(chromosomeFiles, speciesName, scientificName, assembly)
+        return [self._validateUrlComponent(chromosomeFiles[chromosome], 'Ensembl VCF filename')
+                for chromosome in sorted(chromosomeFiles, key=self._naturalSortKey)]
 
-        chromosomeFiles = {}
-
-        for filename in candidates:
-            match = chromosomePattern.fullmatch(filename)
-
-            if match:
-                chromosome = match.group(1).upper()
-                if chromosome in chromosomeFiles:
-                    raise RuntimeError('Duplicate chromosome VCF for {}.'.format(chromosome))
-                chromosomeFiles[chromosome] = filename
-
-        if chromosomeFiles:
-            data = self._requestJson(self.ENSEMBL_REST_ASSEMBLY_URL.format(speciesName),
-                                     'chromosomes for {}'.format(scientificName))
-            if assembly and data.get('assembly_name') != assembly:
-                raise RuntimeError('Cannot establish chromosome completeness: provider assembly {} differs from {}.'
-                                   .format(data.get('assembly_name'), assembly))
-            required = {str(region['name']).upper() for region in data.get('top_level_region', [])
-                        if region.get('coord_system') == 'chromosome'
-                        and re.fullmatch(r'[0-9]+|X|Y|MT', str(region.get('name', '')), re.IGNORECASE)}
-            if not required:
-                raise RuntimeError('Cannot establish the expected chromosomes for {}.'.format(scientificName))
-            missing = required - set(chromosomeFiles)
-            if missing:
-                raise RuntimeError('Missing chromosome VCFs for {}: {}'.format(
-                    scientificName, ', '.join(sorted(missing, key=self._naturalSortKey))))
-            chromosomeOrder = sorted(chromosomeFiles, key=self._naturalSortKey)
-
-            filenames = [
-                chromosomeFiles[chromosome]
-                for chromosome in chromosomeOrder
-                if chromosome in chromosomeFiles
-            ]
-
-            return [
-                self._validateUrlComponent(
-                    filename, 'Ensembl VCF filename'
-                )
-                for filename in filenames
-            ]
-
-        raise RuntimeError(
-            'Cannot select a complete reference VCF for {} in {}.'
-            .format(scientificName, url)
-        )
     # =====================================================================
     # NCBI dbSNP / EVA download
     # =====================================================================
@@ -1482,6 +1449,9 @@ class ProtDownloadVCF(GenomicResourceMixin, EMProtocol):
 
     HTTP_TIMEOUT = 120
     DOWNLOAD_TIMEOUT = 300
+    # Transient network errors (refused/reset connections, 5xx, 429) are retried.
+    HTTP_ATTEMPTS = 4
+    HTTP_RETRY_WAIT = 10
 
     HTTP_HEADERS = {
         'User-Agent': 'Scipion-Chem'
@@ -1543,10 +1513,20 @@ class ProtDownloadVCF(GenomicResourceMixin, EMProtocol):
             method=method
         )
 
-        return urllib.request.urlopen(  # NOSONAR
-            request,
-            timeout=timeout or cls.HTTP_TIMEOUT
-        )
+        for attempt in range(1, cls.HTTP_ATTEMPTS + 1):
+            try:
+                return urllib.request.urlopen(  # NOSONAR
+                    request,
+                    timeout=timeout or cls.HTTP_TIMEOUT
+                )
+            except urllib.error.HTTPError as error:
+                # Missing files (404) and other client errors are answers, not failures.
+                if attempt == cls.HTTP_ATTEMPTS or (error.code < 500 and error.code != 429):
+                    raise
+            except (OSError, http.client.HTTPException):
+                if attempt == cls.HTTP_ATTEMPTS:
+                    raise
+            time.sleep(cls.HTTP_RETRY_WAIT * attempt)
 
 
     def _downloadFile(self, url, outputFile):
@@ -1596,129 +1576,94 @@ class ProtDownloadVCF(GenomicResourceMixin, EMProtocol):
                 break
         raise RuntimeError('VCF column header is missing or invalid: {}'.format(filename))
 
-    @staticmethod
-    def vcfAllelePatterns():
-        bases = re.compile(r'[ACGTNacgtn]+')
-        symbolic = re.compile(r'<[^<>\s,]+>')
-        breakend = re.compile(
-            r'(?:[ACGTNacgtn]+([\[\]])[^\[\]\s]+:[0-9]+\1|'
-            r'([\[\]])[^\[\]\s]+:[0-9]+\2[ACGTNacgtn]+|'
-            r'\.[ACGTNacgtn]+|[ACGTNacgtn]+\.)'
-        )
-        return bases, symbolic, breakend
+    # Records whose REF is not made of explicit bases (e.g. Ensembl's '<W>')
+    # are rejected by htsjdk/GATK; every other field is parsed by bcftools.
+    INVALID_REF_EXPRESSION = 'REF~"[^ACGTNacgtn]"'
+    MALFORMED_REASON = 'invalid REF; expected A/C/G/T/N bases'
 
-    @staticmethod
-    def vcfAltError(value, patterns):
-        alleles = value.split(',')
-        reason = None
-        if value != '.' and '.' in alleles:
-            reason = 'missing ALT cannot be combined with other alleles'
-        bases, symbolic, breakend = patterns
-        for allele in alleles:
-            if not (allele in ('.', '*') or bases.fullmatch(allele)
-                    or symbolic.fullmatch(allele) or breakend.fullmatch(allele)):
-                return 'invalid ALT {!r}'.format(allele)
-        return reason
+    _bcftoolsPrefix = None
 
     @classmethod
-    def vcfRecordError(cls, columns, expectedColumns, patterns):
-        if len(columns) != expectedColumns:
-            return 'expected {} columns, found {}'.format(expectedColumns, len(columns))
-        if not columns[0] or any(character.isspace() for character in columns[0]):
-            return 'invalid CHROM'
-        if not columns[1].isascii() or not columns[1].isdigit():
-            return 'POS must be a non-negative integer'
-        if not patterns[0].fullmatch(columns[3]):
-            return 'invalid REF {!r}; expected A/C/G/T/N bases'.format(columns[3])
-        return cls.vcfAltError(columns[4], patterns)
+    def _getBcftoolsPrefix(cls):
+        """Call the environment binary directly: activating conda costs ~3 s per call."""
+        if ProtDownloadVCF._bcftoolsPrefix is None:
+            binary = Plugin.getEnvPath(RNASEQ_DIC, os.path.join('bin', 'bcftools'))
+            ProtDownloadVCF._bcftoolsPrefix = (
+                'exec ' + shlex.quote(binary) if os.access(binary, os.X_OK) else
+                '{} && exec bcftools'.format(Plugin.getEnvActivationCommand(RNASEQ_DIC)))
+        return ProtDownloadVCF._bcftoolsPrefix
 
     @classmethod
-    def iterCheckedVCFLines(cls, handle, filename):
-        """Yield line metadata, separating headers from checked variant records."""
-        patterns = cls.vcfAllelePatterns()
-        expectedColumns = None
-        for number, line in enumerate(handle, 1):
-            if line.startswith('##') and expectedColumns is None:
-                yield number, line, None, False
-                continue
-            columns = line.rstrip('\r\n').split('\t')
-            if line.startswith('#CHROM\t') and expectedColumns is None:
-                expectedColumns = len(columns)
-                if expectedColumns == 9:
-                    raise RuntimeError('Invalid VCF header in {}: FORMAT has no samples.'.format(filename))
-                yield number, line, None, False
-                continue
-            yield number, line, cls.vcfRecordError(columns, expectedColumns, patterns), True
+    def _runBcftools(cls, arguments, stdoutFile=None):
+        """Run bcftools from the RNA-seq environment (also usable without a protocol)."""
+        command = '{} {}'.format(cls._getBcftoolsPrefix(),
+                                 ' '.join(shlex.quote(str(value)) for value in arguments))
+        with (open(stdoutFile, 'w') if stdoutFile else open(os.devnull, 'w')) as output:
+            result = subprocess.run(command, shell=True, executable='/bin/bash', env=Plugin.getEnviron(),
+                                    stdout=output, stderr=subprocess.PIPE, text=True)
+        if result.returncode != 0:
+            errors = [line for line in result.stderr.splitlines() if line and not line.startswith('[W::')]
+            raise RuntimeError(' '.join(errors[-3:]) or 'bcftools exited with code {}'.format(result.returncode))
 
-    @staticmethod
-    def raiseVCFRecordError(filename, number, line, reason):
-        columns = line.rstrip('\r\n').split('\t')
-        location = ':'.join(columns[:2])
-        variant = columns[2] if len(columns) > 2 else '?'
-        raise RuntimeError(
-            'Malformed VCF {} at line {} ({}; ID={}): {}. '
-            'No records were filtered; use a corrected source VCF.'
-            .format(filename, number, location, variant, reason)
-        )
-
-    @staticmethod
-    def openVCFRepairOutputs(stack, validOutput, rejectedOutput):
-        if validOutput is None:
-            return None, None
-        from Bio.bgzf import BgzfWriter
-        output = stack.enter_context(BgzfWriter(validOutput, 'wb'))
-        report = stack.enter_context(open(rejectedOutput, 'w'))
-        writer = csv.writer(report, delimiter='\t', lineterminator='\n')
-        writer.writerow(['line', 'reason', 'original_record'])
-        return output, writer
+    def _getThreads(self):
+        threads = getattr(self, 'numberOfThreads', None)
+        return max(1, threads.get()) if threads is not None and threads.get() else 1
 
     @classmethod
-    def processVCFRecords(cls, handle, filename, output, reportWriter):
-        validCount = rejectedCount = 0
-        for number, line, reason, isRecord in cls.iterCheckedVCFLines(handle, filename):
-            if reason:
-                if reportWriter is None:
-                    cls.raiseVCFRecordError(filename, number, line, reason)
-                reportWriter.writerow([number, reason, line.rstrip('\r\n')])
-                rejectedCount += 1
-                continue
-            if isRecord:
-                validCount += 1
-            if output is not None:
-                output.write((line.rstrip('\r\n') + '\n').encode('utf-8'))
-        return validCount, rejectedCount
+    def _findMalformedRecords(cls, filename, recordsFile, threads=1):
+        """Single bcftools pass: parse every record and list those with an invalid REF.
+
+        Truncated or unparsable files make bcftools fail. Returns the number of
+        malformed records written (without header) to recordsFile.
+        """
+        try:
+            cls._runBcftools(['view', '--threads', threads, '--no-header',
+                              '--include', cls.INVALID_REF_EXPRESSION, filename], stdoutFile=recordsFile)
+        except RuntimeError as error:
+            raise RuntimeError('Invalid compressed VCF or unparsable record in {}: {}'.format(
+                filename, error)) from error
+        with open(recordsFile) as handle:
+            return sum(1 for line in handle if line.strip())
 
     @classmethod
-    def _validateVCFRecords(cls, filename, validOutput=None, rejectedOutput=None):
-        """Check mandatory VCF fields, optionally writing an audited repair.
+    def _validateVCFRecords(cls, filename, threads=1):
+        """Check the header and all records with bcftools (C, multithreaded).
 
-        REF must contain explicit A/C/G/T/N bases; symbolic and breakend ALT
-        alleles are allowed. INFO/FORMAT semantics and reference concordance
-        require separate, reference-aware validation.
+        Much faster than parsing in Python. Malformed records stop execution
+        with their location; enable repair to exclude them instead.
         """
         assemblies = cls._validateVCFHeader(filename)
+        recordsFile = filename + '.malformed.tmp'
         try:
-            with ExitStack() as stack:
-                handle = stack.enter_context(gzip.open(filename, 'rt'))
-                output, reportWriter = cls.openVCFRepairOutputs(stack, validOutput, rejectedOutput)
-                validCount, rejectedCount = cls.processVCFRecords(handle, filename, output, reportWriter)
-        except (OSError, EOFError, UnicodeError, zlib.error) as error:
-            raise RuntimeError('Invalid compressed VCF {}: {}'.format(filename, error)) from error
-        if validOutput is None:
-            return assemblies
-        if not validCount:
-            raise RuntimeError('VCF repair would leave no valid records: {}'.format(filename))
-        return rejectedCount
+            count = cls._findMalformedRecords(filename, recordsFile, threads)
+            if count:
+                with open(recordsFile) as handle:
+                    columns = handle.readline().rstrip('\r\n').split('\t')
+                raise RuntimeError(
+                    'Malformed VCF {}: {} record(s) with an invalid REF, first at {} (ID={}, REF={!r}). '
+                    'No records were filtered. Enable "Repair malformed records" to exclude them with '
+                    'a report, or use a corrected source VCF.'.format(
+                        filename, count, ':'.join(columns[:2]), columns[2] if len(columns) > 2 else '?',
+                        columns[3] if len(columns) > 3 else '?'))
+        finally:
+            if os.path.exists(recordsFile):
+                os.remove(recordsFile)
+        return assemblies
+
+    @staticmethod
+    def _hasVCFRecords(filename):
+        with gzip.open(filename, 'rt') as handle:
+            return any(not line.startswith('#') for line in handle)
 
     def _repairVCF(self, filename):
-        """Replace malformed records with an audited, BGZF-compressed copy."""
-        try:
-            self._validateVCFRecords(filename)
-            return False
-        except RuntimeError as error:
-            if not str(error).startswith('Malformed VCF '):
-                raise
+        """Exclude malformed records with bcftools, keeping the original and a report.
 
+        One pass detects malformed records; only if there are any, a second
+        pass writes the filtered BGZF VCF together with its CSI index.
+        """
+        self._validateVCFHeader(filename)
+        threads = self._getThreads()
+        records = filename + '.malformed.tmp'
         temporary = filename + '.repair.tmp.vcf.gz'
         report = filename + '.excluded.tsv'
         temporaryReport = report + '.tmp'
@@ -1728,18 +1673,30 @@ class ProtDownloadVCF(GenomicResourceMixin, EMProtocol):
             backup = filename + '.original.{}'.format(number)
             number += 1
         try:
-            excluded = self._validateVCFRecords(filename, temporary, temporaryReport)
+            excluded = self._findMalformedRecords(filename, records, threads)
+            if not excluded:
+                return False
+            self._runBcftools(['view', '--threads', threads, '--exclude', self.INVALID_REF_EXPRESSION,
+                               '--output-type', 'z', '--write-index=csi', '--output', temporary, filename])
+            if not self._hasVCFRecords(temporary):
+                raise RuntimeError('VCF repair would leave no valid records: {}'.format(filename))
+            with open(records) as source, open(temporaryReport, 'w', newline='') as target:
+                writer = csv.writer(target, delimiter='\t', lineterminator='\n')
+                writer.writerow(['reason', 'original_record'])
+                writer.writerows([self.MALFORMED_REASON, line.rstrip('\r\n')]
+                                 for line in source if line.strip())
             if os.path.exists(report):
                 shutil.copy2(report, backup + '.previous-exclusions.tsv')
-            # Keep the source intact until the complete stream has been read.
+            # Keep the source intact until the complete filtered file exists.
             os.replace(filename, backup)
             try:
                 # Publish the audit marker before the repaired data. A failed
                 # publication must not expose a filtered file as an original
                 # eligible for reuse of the provider's unfiltered index.
                 os.replace(temporaryReport, report)
-                os.replace(temporary, filename)
                 self._removeLocalVCFIndexes(filename)
+                os.replace(temporary, filename)
+                os.replace(temporary + '.csi', filename + '.csi')
             except OSError:
                 os.replace(backup, filename)
                 previousReport = backup + '.previous-exclusions.tsv'
@@ -1753,7 +1710,7 @@ class ProtDownloadVCF(GenomicResourceMixin, EMProtocol):
                          .format(filename, excluded, backup, report))
             return True
         finally:
-            for path in (temporary, temporaryReport):
+            for path in (records, temporary, temporary + '.csi', temporaryReport):
                 if os.path.exists(path):
                     os.remove(path)
 
@@ -1864,7 +1821,7 @@ class ProtDownloadVCF(GenomicResourceMixin, EMProtocol):
         """Create a CSI index locally using bcftools."""
         self.info('No remote VCF index available. Generating CSI index.')
 
-        arguments = 'index -f -c {}'.format(shlex.quote(vcfFile))
+        arguments = 'index -f -c --threads {} {}'.format(self._getThreads(), shlex.quote(vcfFile))
 
         try:
             Plugin.runCondaCommand(self, arguments, RNASEQ_DIC, 'bcftools')
@@ -1884,28 +1841,32 @@ class ProtDownloadVCF(GenomicResourceMixin, EMProtocol):
 
         return indexPath
 
+    def _checkDeclaredAssembly(self, vcfFile, assembly):
+        declaredAssemblies = self._validateVCFHeader(vcfFile)
+        if assembly is None:
+            return
+        if declaredAssemblies and assembly not in declaredAssemblies:
+            raise RuntimeError('VCF reference {} does not match the requested assembly {}.'.format(
+                ', '.join(sorted(declaredAssemblies)), assembly))
+        if not declaredAssemblies:
+            self.warning('VCF header does not identify its assembly; compatibility with {} '
+                         'could not be verified.'.format(assembly))
+
+    def _checkOrRepairRecords(self, vcfFile):
+        """Return True when malformed records were excluded from the VCF."""
+        if hasattr(self, 'repairMalformedRecords') and self.repairMalformedRecords.get():
+            return self._repairVCF(vcfFile)
+        self._validateVCFRecords(vcfFile, self._getThreads())
+        return False
+
     def _ensureVCFIndex(self, vcfFile, vcfUrl, availableFiles=None, remoteFilename=None, assembly=None):
         """Reuse/download a VCF index or create a CSI index locally.
 
         A remote TBI is preferred for compatibility with downstream tools.
         When the source has no index, bcftools creates a CSI index.
         """
-        declaredAssemblies = self._validateVCFHeader(vcfFile)
-        if assembly is not None:
-            if declaredAssemblies and assembly not in declaredAssemblies:
-                raise RuntimeError('VCF reference {} does not match the requested assembly {}.'.format(
-                    ', '.join(sorted(declaredAssemblies)), assembly
-                ))
-            if not declaredAssemblies:
-                self.warning('VCF header does not identify its assembly; compatibility with {} '
-                             'could not be verified.'.format(assembly))
-
-        allowRepair = hasattr(self, 'repairMalformedRecords') and self.repairMalformedRecords.get()
-        if allowRepair:
-            repaired = self._repairVCF(vcfFile)
-        else:
-            self._validateVCFRecords(vcfFile)
-            repaired = False
+        self._checkDeclaredAssembly(vcfFile, assembly)
+        repaired = self._checkOrRepairRecords(vcfFile)
         # A provider index describes the unfiltered source and must never be
         # attached to a repaired file, including when resuming this protocol.
         if repaired or os.path.exists(vcfFile + '.excluded.tsv'):

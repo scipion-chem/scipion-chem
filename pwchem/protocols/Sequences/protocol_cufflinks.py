@@ -187,25 +187,29 @@ class ProtCufflinks(GATKPreparationMixin, EMProtocol):
             raise RuntimeError('Unexpected expression table header: {}'.format(path))
         return columns
 
+    def _hasExpressionColumns(self, columns):
+        if self.mode.get() == self.CUFFLINKS:
+            return 'FPKM' in columns
+        return {column for column in columns if column.endswith('_FPKM')} == {
+            label + '_FPKM' for label in self._getLabels()}
+
+    def _checkDiffLabels(self, path, filename):
+        with open(path, newline='') as handle:
+            for row in csv.DictReader(handle, delimiter='\t'):
+                if [row.get('sample_1'), row.get('sample_2')] != self._getLabels():
+                    raise RuntimeError('Condition labels in {} do not match the input order.'.format(filename))
+
     def _checkOutputs(self, directory):
         for filename in ('isoforms.fpkm_tracking', 'genes.fpkm_tracking'):
             columns = self._checkTable(os.path.join(directory, filename), ['tracking_id', 'gene_id', 'locus'])
-            if self.mode.get() == self.CUFFLINKS:
-                valid = 'FPKM' in columns
-            else:
-                valid = {column for column in columns if column.endswith('_FPKM')} == {
-                    label + '_FPKM' for label in self._getLabels()}
-            if not valid:
+            if not self._hasExpressionColumns(columns):
                 raise RuntimeError('Missing expression columns in {}.'.format(filename))
         if self.mode.get() == self.CUFFDIFF:
             required = ['test_id', 'sample_1', 'sample_2', 'status', 'p_value', 'q_value', 'significant']
             for filename in ('isoform_exp.diff', 'gene_exp.diff'):
                 path = os.path.join(directory, filename)
                 self._checkTable(path, required)
-                with open(path, newline='') as handle:
-                    for row in csv.DictReader(handle, delimiter='\t'):
-                        if [row.get('sample_1'), row.get('sample_2')] != self._getLabels():
-                            raise RuntimeError('Condition labels in {} do not match the input order.'.format(filename))
+                self._checkDiffLabels(path, filename)
         elif not os.path.isfile(os.path.join(directory, 'transcripts.gtf')):
             raise RuntimeError('Cufflinks did not produce transcripts.gtf.')
 
@@ -311,7 +315,14 @@ class ProtCufflinks(GATKPreparationMixin, EMProtocol):
         return errors
 
     @staticmethod
-    def _fastaDigests(path):
+    def _fastaHeaderName(line, path):
+        fields = line[1:].split()
+        if not fields:
+            raise ValueError('Empty FASTA identifier in {}'.format(path))
+        return fields[0]
+
+    @classmethod
+    def _fastaDigests(cls, path):
         """Compare named FASTA sequences, independent of wrapping and case."""
         sequences, name, digest = [], None, None
         with open(path, 'rb') as handle:
@@ -319,10 +330,7 @@ class ProtCufflinks(GATKPreparationMixin, EMProtocol):
                 if line.startswith(b'>'):
                     if name is not None:
                         sequences.append((name, digest.hexdigest()))
-                    fields = line[1:].split()
-                    if not fields:
-                        raise ValueError('Empty FASTA identifier in {}'.format(path))
-                    name, digest = fields[0], hashlib.sha256()
+                    name, digest = cls._fastaHeaderName(line, path), hashlib.sha256()
                 elif line.strip():
                     if digest is None:
                         raise ValueError('Sequence before FASTA header in {}'.format(path))
@@ -332,6 +340,92 @@ class ProtCufflinks(GATKPreparationMixin, EMProtocol):
         if not sequences or len({name for name, _ in sequences}) != len(sequences):
             raise ValueError('Missing or duplicate FASTA identifiers in {}'.format(path))
         return sequences
+
+    @staticmethod
+    def _countFpkm(path):
+        """Return (features, features with a valid FPKM > 0) of a Cufflinks tracking table."""
+        count = positive = 0
+        with open(path, newline='') as handle:
+            for row in csv.DictReader(handle, delimiter='\t'):
+                count += 1
+                try:
+                    value = float(row.get('FPKM', ''))
+                except (TypeError, ValueError):
+                    continue
+                if row.get('FPKM_status') == 'OK' and math.isfinite(value) and value > 0:
+                    positive += 1
+        return count, positive
+
+    def _countAssembledTranscripts(self, path):
+        identifiers = set()
+        for _, fields, _ in self.iterGtfRecords(path):
+            match = (re.search(r'(?:^|;)\s*transcript_id\s+"([^"\n]+)"', fields[8])
+                     if fields[2] == 'transcript' else None)
+            if match:
+                identifiers.add(match.group(1))
+        return len(identifiers)
+
+    @staticmethod
+    def _validQValue(row):
+        try:
+            qvalue = float(row.get('q_value', ''))
+        except (TypeError, ValueError):
+            return False
+        return math.isfinite(qvalue) and 0 <= qvalue <= 1
+
+    @staticmethod
+    def _changeDirection(row):
+        """Return 'first', 'second' or None for a significant Cuffdiff row."""
+        try:
+            change = float(row.get('log2(fold_change)', ''))
+        except (TypeError, ValueError):
+            return None
+        if math.isnan(change) or change == 0:
+            return None
+        return 'first' if change < 0 else 'second'
+
+    @classmethod
+    def _diffRowCategories(cls, row):
+        """Cuffdiff categories a row counts towards, besides the total."""
+        if row.get('status') != 'OK':
+            return ['untested']
+        flag = row.get('significant', '').lower()
+        if not cls._validQValue(row) or flag not in ('yes', 'no'):
+            return ['tested', 'unknown']
+        if flag == 'no':
+            return ['tested', 'nonsignificant']
+        direction = cls._changeDirection(row)
+        return ['tested', 'significant'] + ([direction] if direction else [])
+
+    @classmethod
+    def _countDiff(cls, path):
+        counts = dict.fromkeys(('total', 'tested', 'significant', 'first', 'second',
+                                'nonsignificant', 'untested', 'unknown'), 0)
+        with open(path, newline='') as handle:
+            for row in csv.DictReader(handle, delimiter='\t'):
+                counts['total'] += 1
+                for category in cls._diffRowCategories(row):
+                    counts[category] += 1
+        return counts
+
+    def _cufflinksSummary(self, obj):
+        summary = []
+        for label, path in [('Genes', obj.getGenesFile()), ('Transcripts', obj.getFileName())]:
+            summary.append('{}: {} quantified; {} with valid FPKM > 0'.format(label, *self._countFpkm(path)))
+        summary.append('Assembled transcripts: {}'.format(self._countAssembledTranscripts(obj.getTranscriptsFile())))
+        return summary
+
+    def _cuffdiffSummary(self, obj):
+        summary = ['First condition: {} ({})'.format(obj.getSampleLabel(), obj.getSampleName()),
+                   'Second condition: {} ({})'.format(obj.getComparisonLabel(), obj.getComparisonSample()),
+                   'Native log2 fold change: second condition / first condition.',
+                   'Cuffdiff uses one BAM per condition without biological replicates.']
+        for label, path in [('Genes', obj.getGeneDiffFile()), ('Transcripts', obj.getIsoformDiffFile())]:
+            summary.append('{}: {total} total; {tested} tested; {significant} significant '
+                           '({first} higher in first, {second} higher in second); '
+                           '{nonsignificant} not significant; {untested} untested or failed; '
+                           '{unknown} tested with unknown significance.'.format(label, **self._countDiff(path)))
+        return summary
 
     def _summary(self):
         summary = ['Expression analysis: {}'.format(self._getProgram())]
@@ -344,66 +438,9 @@ class ProtCufflinks(GATKPreparationMixin, EMProtocol):
                         'Library type: {}'.format(self.LIBRARY_TYPES[self.libraryType.get()])])
         try:
             if self.mode.get() == self.CUFFLINKS:
-                for label, path in [('Genes', obj.getGenesFile()), ('Transcripts', obj.getFileName())]:
-                    with open(path, newline='') as handle:
-                        rows = csv.DictReader(handle, delimiter='\t')
-                        count = positive = 0
-                        for row in rows:
-                            count += 1
-                            try:
-                                value = float(row.get('FPKM', ''))
-                            except (TypeError, ValueError):
-                                continue
-                            if row.get('FPKM_status') == 'OK' and math.isfinite(value) and value > 0:
-                                positive += 1
-                    summary.append('{}: {} quantified; {} with valid FPKM > 0'.format(label, count, positive))
-                identifiers = set()
-                for _, fields, _ in self.iterGtfRecords(obj.getTranscriptsFile()):
-                    if fields[2] == 'transcript':
-                        match = re.search(r'(?:^|;)\s*transcript_id\s+"([^"\n]+)"', fields[8])
-                        if match:
-                            identifiers.add(match.group(1))
-                summary.append('Assembled transcripts: {}'.format(len(identifiers)))
+                summary.extend(self._cufflinksSummary(obj))
             else:
-                summary.extend(['First condition: {} ({})'.format(obj.getSampleLabel(), obj.getSampleName()),
-                                'Second condition: {} ({})'.format(obj.getComparisonLabel(), obj.getComparisonSample()),
-                                'Native log2 fold change: second condition / first condition.',
-                                'Cuffdiff uses one BAM per condition without biological replicates.'])
-                for label, path in [('Genes', obj.getGeneDiffFile()), ('Transcripts', obj.getIsoformDiffFile())]:
-                    counts = {'total': 0, 'tested': 0, 'significant': 0, 'first': 0, 'second': 0,
-                              'nonsignificant': 0, 'untested': 0, 'unknown': 0}
-                    with open(path, newline='') as handle:
-                        for row in csv.DictReader(handle, delimiter='\t'):
-                            counts['total'] += 1
-                            if row.get('status') != 'OK':
-                                counts['untested'] += 1
-                                continue
-                            counts['tested'] += 1
-                            flag = row.get('significant', '').lower()
-                            try:
-                                qvalue = float(row.get('q_value', ''))
-                                if not math.isfinite(qvalue) or not 0 <= qvalue <= 1:
-                                    raise ValueError
-                            except (TypeError, ValueError):
-                                counts['unknown'] += 1
-                                continue
-                            if flag == 'no':
-                                counts['nonsignificant'] += 1
-                                continue
-                            if flag != 'yes':
-                                counts['unknown'] += 1
-                                continue
-                            counts['significant'] += 1
-                            try:
-                                change = float(row.get('log2(fold_change)', ''))
-                                if not math.isnan(change):
-                                    counts['first' if change < 0 else 'second'] += (change != 0)
-                            except (TypeError, ValueError):
-                                pass
-                    summary.append('{}: {total} total; {tested} tested; {significant} significant '
-                                   '({first} higher in first, {second} higher in second); '
-                                   '{nonsignificant} not significant; {untested} untested or failed; '
-                                   '{unknown} tested with unknown significance.'.format(label, **counts))
+                summary.extend(self._cuffdiffSummary(obj))
         except (OSError, ValueError, RuntimeError) as error:
             summary.append('Result statistics unavailable: {}'.format(error))
         return summary

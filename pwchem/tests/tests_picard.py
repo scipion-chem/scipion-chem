@@ -20,11 +20,13 @@
 # * All comments concerning this program package may be sent to the
 # * e-mail address 'scipion@cnb.csic.es'
 # ***************************************************************************
-import gzip
 import json
 import os
 import tempfile
 import unittest
+from itertools import islice
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from pyworkflow.tests import BaseTest, DataSet, setupTestProject
 
@@ -34,6 +36,9 @@ from pwchem.protocols import (
     ProtRNASeqAlignment,
     ProtPicard
 )
+from pwchem.utils.utilsRNA import openFastq
+from pwchem.viewers.viewer_alignment import AlignmentViewer
+from pwchem.viewers.viewer_picard import PicardViewer
 
 
 N_TEST_READS = 1000
@@ -81,330 +86,255 @@ class TestPicardMetrics(unittest.TestCase):
 
 
 class TestPicard(BaseTest):
-    """Test Picard processing of RNA-seq BAM alignments."""
+    """Test Picard processing of a small STAR alignment (built once per class)."""
 
     @classmethod
     def setUpClass(cls):
         setupTestProject(cls)
-
         cls.dataset = DataSet.getDataSet('genomics')
-        cls.fastqFile = cls.dataset.getFile('mouseFastq')
-        cls.genomeFile = cls.dataset.getFile('mouseGenomeFile')
-        cls.gtfFile = cls.dataset.getFile('mouseGtfFile')
-    # ---------------------------------------------------------------------
-    # Input preparation
-    # ---------------------------------------------------------------------
+        cls._inputAlignment = None
 
-    @staticmethod
-    def _openTextFile(fileName):
-        """Open plain-text or gzip-compressed files in text mode."""
-        if fileName.endswith('.gz'):
-            return gzip.open(fileName, 'rt')
+    def _getInputAlignment(self):
+        """Import a reduced FASTQ and the chr1 genome and align them with STAR once."""
+        cls = type(self)
+        if cls._inputAlignment is not None:
+            return cls._inputAlignment
+        fastq = self.getOutputPath('mouse_picard_test.fastq')
+        with openFastq(self.dataset.getFile('mouseFastq')) as source, open(fastq, 'w') as target:
+            target.writelines(islice(source, N_TEST_READS * 4))
+        reads = self.newProtocol(ProtImportFastq, objLabel='Import Picard test FASTQ', inputFastq1=fastq,
+                                 sampleName='mouse_picard_test', isPaired=False, runFastqc=False)
+        self.launchProtocol(reads)
+        genomes = self.newProtocol(ProtImportGenomes, objLabel='Import Picard test genome', genomesData=json.dumps([{
+            'scientificName': 'Mus musculus', 'assembly': 'GRCm39', 'release': '116',
+            'fastaFile': self.dataset.getFile('mouseGenomeFile'), 'gtfFile': self.dataset.getFile('mouseGtfFile')}]))
+        self.launchProtocol(genomes)
+        alignment = self.newProtocol(
+            ProtRNASeqAlignment, objLabel='Create Picard test alignment', genomeIndex=0,
+            aligner=ProtRNASeqAlignment.ALIGN_STAR, rnaStrandness=0, keepIntermediateFiles=False,
+            numberOfThreads=4, numberOfMpi=1)
+        alignment.inputFastq.set(reads.outputFastq)
+        alignment.inputGenomes.set(genomes.referenceGenomes)
+        self.launchProtocol(alignment)
+        self._assertFile(alignment.outputAlignment.getFileName())
+        cls._inputAlignment = alignment.outputAlignment
+        return cls._inputAlignment
 
-        return open(fileName, 'r')
+    def _assertFile(self, path):
+        self.assertTrue(path and os.path.isfile(path) and os.path.getsize(path) > 0,
+                        'Missing or empty file: {}'.format(path))
 
-    def _createSmallFastq(self):
-        """Create a reduced FASTQ containing the first N_TEST_READS reads."""
-        outputFastq = self.getOutputPath(
-            'mouse_picard_test.fastq'
-        )
-        maxLines = N_TEST_READS * 4
-
-        with self._openTextFile(self.fastqFile) as inputFile, \
-                open(outputFastq, 'w') as outputFile:
-
-            for lineNumber, line in enumerate(inputFile):
-                if lineNumber >= maxLines:
-                    break
-
-                outputFile.write(line)
-
-        self.assertTrue(
-            os.path.isfile(outputFastq),
-            'Reduced FASTQ was not created.'
-        )
-
-        self.assertGreater(
-            os.path.getsize(outputFastq),
-            0,
-            'Reduced FASTQ is empty.'
-        )
-
-        return outputFastq
-
-    def _createInputAlignment(self):
-        """Create a small STAR alignment to use as Picard input."""
-        smallFastq = self._createSmallFastq()
-
-        sampleName = 'mouse_picard_test'
-
-        # -------------------------------------------------------------
-        # Import FASTQ
-        # -------------------------------------------------------------
-
-        importFastqProtocol = self.newProtocol(
-            ProtImportFastq,
-            objLabel='Import Picard test FASTQ',
-            inputFastq1=smallFastq,
-            sampleName=sampleName,
-            isPaired=False,
-            runFastqc=False
-        )
-
-        self.launchProtocol(
-            importFastqProtocol
-        )
-
-        self.assertTrue(
-            hasattr(importFastqProtocol, 'outputFastq'),
-            'ProtImportFastq did not produce outputFastq.'
-        )
-
-        # -------------------------------------------------------------
-        # Import reduced reference genome
-        # -------------------------------------------------------------
-
-        genomesData = [
-            {
-                'scientificName': 'Mus musculus',
-                'assembly': 'GRCm39',
-                'release': '116',
-                'fastaFile': self.genomeFile,
-                'gtfFile': self.gtfFile
-            }
-        ]
-
-        importGenomeProtocol = self.newProtocol(
-            ProtImportGenomes,
-            objLabel='Import Picard test genome',
-            genomesData=json.dumps(genomesData)
-        )
-
-        self.launchProtocol(
-            importGenomeProtocol
-        )
-
-        self.assertTrue(
-            hasattr(importGenomeProtocol, 'referenceGenomes'),
-            'ProtImportGenomes did not produce referenceGenomes.'
-        )
-
-        self.assertEqual(
-            importGenomeProtocol.referenceGenomes.getSize(),
-            1
-        )
-
-        # -------------------------------------------------------------
-        # Create STAR alignment
-        # -------------------------------------------------------------
-
-        alignmentProtocol = self.newProtocol(
-            ProtRNASeqAlignment,
-            objLabel='Create Picard test alignment',
-            genomeIndex=0,
-            aligner=ProtRNASeqAlignment.ALIGN_STAR,
-            rnaStrandness=0,
-            keepIntermediateFiles=False,
-            numberOfThreads=4,
-            numberOfMpi=1
-        )
-
-        alignmentProtocol.inputFastq.set(
-            importFastqProtocol.outputFastq
-        )
-
-        alignmentProtocol.inputGenomes.set(
-            importGenomeProtocol.referenceGenomes
-        )
-
-        self.launchProtocol(
-            alignmentProtocol
-        )
-
-        self.assertTrue(
-            hasattr(alignmentProtocol, 'outputAlignment'),
-            'ProtRNASeqAlignment did not produce outputAlignment.'
-        )
-
-        alignment = alignmentProtocol.outputAlignment
-
-        self.assertTrue(
-            os.path.isfile(alignment.getFileName()),
-            'Input BAM for Picard was not created.'
-        )
-
-        self.assertGreater(
-            os.path.getsize(alignment.getFileName()),
-            0,
-            'Input BAM for Picard is empty.'
-        )
-
-        return alignment
-
-    # ---------------------------------------------------------------------
-    # Output checks
-    # ---------------------------------------------------------------------
-
-    def _checkPicardOutput(
-            self,
-            protocol,
-            expectedSampleName
-    ):
-        """Check the Picard output AlignmentFile and BAM index."""
-        self.assertTrue(
-            hasattr(protocol, 'outputAlignment'),
-            'ProtPicard did not produce outputAlignment.'
-        )
-
+    def _runPicard(self, label, **options):
+        inputAlignment = self._getInputAlignment()
+        protocol = self.newProtocol(ProtPicard, objLabel=label, **options)
+        protocol.inputAlignment.set(inputAlignment)
+        self.launchProtocol(protocol)
+        self.assertTrue(hasattr(protocol, 'outputAlignment'), 'ProtPicard did not produce outputAlignment.')
         output = protocol.outputAlignment
-
-        bamFile = output.getFileName()
-
-        self.assertTrue(
-            os.path.isfile(bamFile),
-            'Picard BAM was not created: {}'.format(
-                bamFile
-            )
-        )
-
-        self.assertGreater(
-            os.path.getsize(bamFile),
-            0,
-            'Picard BAM is empty: {}'.format(
-                bamFile
-            )
-        )
-
-        baiFile = output.getIndexFile()
-
-        self.assertTrue(
-            os.path.isfile(baiFile),
-            'Picard BAM index was not created: {}'.format(
-                baiFile
-            )
-        )
-
-        self.assertGreater(
-            os.path.getsize(baiFile),
-            0,
-            'Picard BAM index is empty: {}'.format(
-                baiFile
-            )
-        )
-
-        self.assertTrue(
-            output.isIndexed()
-        )
-
-        self.assertTrue(
-            output.isSorted()
-        )
-
-        self.assertEqual(
-            output.getSampleName(),
-            expectedSampleName
-        )
-
-        return output
-
-    # ---------------------------------------------------------------------
-    # Tests
-    # ---------------------------------------------------------------------
+        self._assertFile(output.getFileName())
+        self._assertFile(output.getIndexFile())
+        self.assertTrue(output.isIndexed() and output.isSorted())
+        self.assertEqual(output.getSampleName(), inputAlignment.getSampleName())
+        self.assertEqual(os.path.abspath(output.getReferenceFasta()),
+                         os.path.abspath(inputAlignment.getReferenceFasta()))
+        return protocol
 
     def testPicardDefaultProcessing(self):
-        """Test AddOrReplaceReadGroups followed by MarkDuplicates."""
-        print(
-            '\nPicard: AddOrReplaceReadGroups + MarkDuplicates'
-        )
-
-        inputAlignment = self._createInputAlignment()
-
-        protocol = self.newProtocol(
-            ProtPicard,
-            objLabel='Picard default processing',
-            addReadGroups=True,
-            markDuplicates=True,
-            reorderBam=False
-        )
-
-        protocol.inputAlignment.set(
-            inputAlignment
-        )
-
-        self.launchProtocol(
-            protocol
-        )
-
-        output = self._checkPicardOutput(
-            protocol,
-            inputAlignment.getSampleName()
-        )
-
-        metricsFile = (
-            protocol._getMarkDuplicatesMetricsFile()
-        )
-
-        self.assertTrue(
-            os.path.isfile(metricsFile),
-            'Picard duplication metrics file was not created.'
-        )
-
-        self.assertGreater(
-            os.path.getsize(metricsFile),
-            0,
-            'Picard duplication metrics file is empty.'
-        )
-
-        self.assertEqual(
-            os.path.abspath(
-                output.getReferenceFasta()
-            ),
-            os.path.abspath(
-                inputAlignment.getReferenceFasta()
-            )
-        )
+        """AddOrReplaceReadGroups followed by MarkDuplicates."""
+        protocol = self._runPicard('Picard default processing',
+                                   addReadGroups=True, markDuplicates=True, reorderBam=False)
+        self._assertFile(protocol._getMarkDuplicatesMetricsFile())
 
     def testPicardReorderBam(self):
-        """Test Picard ReorderSam using the alignment reference FASTA."""
-        print(
-            '\nPicard: ReorderSam'
-        )
+        """ReorderSam using the alignment reference FASTA."""
+        protocol = self._runPicard('Picard ReorderSam', addReadGroups=False, markDuplicates=False, reorderBam=True)
+        self.assertTrue(os.path.isfile(protocol._getReorderedBam()), 'Reordered BAM was not created.')
 
-        inputAlignment = self._createInputAlignment()
 
-        protocol = self.newProtocol(
-            ProtPicard,
-            objLabel='Picard ReorderSam',
-            addReadGroups=False,
-            markDuplicates=False,
-            reorderBam=True
-        )
+class TestPicardViewer(unittest.TestCase):
+    def setUp(self):
+        self.viewer = object.__new__(PicardViewer)
 
-        protocol.inputAlignment.set(
-            inputAlignment
-        )
+    @patch('pwchem.viewers.viewer_picard.TableView')
+    def test_sequence_order_matches_by_name(self, table):
+        self.viewer._readComparisonHeaders = lambda: (
+            ({'chr1': 10, 'chr2': 20}, [], None),
+            ({'chr2': 20, 'chr1': 10}, [], None))
+        self.viewer._readReferenceDictionary = lambda: {'chr2': 20, 'chr1': 10}
+        self.viewer._showSequenceOrder()
+        self.assertEqual(table.call_args.kwargs['dataList'],
+                         [('chr1', '10 / 10 / 10', 1, 2, 2, 'Yes', 'Yes'),
+                          ('chr2', '20 / 20 / 20', 2, 1, 1, 'Yes', 'Yes')])
 
-        self.launchProtocol(
-            protocol
-        )
+    @patch('pwchem.viewers.viewer_picard.ttk')
+    @patch('pwchem.viewers.viewer_picard.tk.Toplevel')
+    def test_read_groups_include_all_tags(self, window, ttk):
+        self.viewer._tkRoot = None
+        self.viewer._readComparisonHeaders = lambda: (
+            ({}, [{'ID': 'old', 'SM': 'sample'}], None),
+            ({}, [{'ID': 'new', 'LB': 'library'}], None))
+        self.viewer._showReadGroups()
+        rows = ttk.Treeview.return_value.insert.call_args_list
+        self.assertEqual(rows[0].kwargs['values'], ('ID', 'old', 'new'))
+        self.assertEqual(rows[1].kwargs['values'], ('SM', 'sample', 'Not defined'))
 
-        output = self._checkPicardOutput(
-            protocol,
-            inputAlignment.getSampleName()
-        )
+    @patch('pwchem.viewers.viewer_picard.ttk')
+    @patch('pwchem.viewers.viewer_picard.tk.Toplevel')
+    def test_no_input_read_groups_is_explicit(self, window, ttk):
+        self.viewer._tkRoot = None
+        self.viewer._readComparisonHeaders = lambda: (({}, [], None), ({}, [{'ID': 'new'}], None))
+        self.viewer._showReadGroups()
+        self.assertIn('Input: 0 read groups; output: 1', ttk.Label.call_args.kwargs['text'])
+        self.assertEqual(ttk.Treeview.return_value.insert.call_args_list[0].kwargs['values'],
+                         ('ID', 'Not defined', 'new'))
 
-        self.assertEqual(
-            os.path.abspath(
-                output.getReferenceFasta()
-            ),
-            os.path.abspath(
-                inputAlignment.getReferenceFasta()
-            )
-        )
+    def test_summary_counts_paired_and_missing(self):
+        row = {'UNPAIRED_READS_EXAMINED': '12', 'READ_PAIRS_EXAMINED': '20',
+               'UNPAIRED_READ_DUPLICATES': '3', 'READ_PAIR_DUPLICATES': '5',
+               'READ_PAIR_OPTICAL_DUPLICATES': '0', 'PERCENT_DUPLICATION': 0.25}
+        self.assertEqual(self.viewer._summaryValues(row), [52, 13, 39, 0.25, 0, None, 20, 12])
+        self.assertIsNone(ProtPicard.parseDuplicationMetricRow({'PERCENT_DUPLICATION': ''})['PERCENT_DUPLICATION'])
 
-        self.assertTrue(
-            os.path.isfile(
-                protocol._getReorderedBam()
-            ),
-            'Reordered BAM was not created.'
-        )
+    def test_igv_batch_starts_with_local_genome_and_handles_spaces(self):
+        viewer = object.__new__(AlignmentViewer)
+        viewer._getFirstMappedRegion = lambda *args: 'chr1:1-100'
+        with tempfile.TemporaryDirectory() as directory:
+            fasta = os.path.join(directory, 'reference with spaces.fa')
+            for path in (fasta, fasta + '.fai'):
+                with open(path, 'w') as handle:
+                    handle.write('data')
+            batch = viewer._createIgvBatchFile('/tmp/input file.bam', fasta, None, '/tmp/index file.bai')
+            try:
+                with open(batch) as handle:
+                    lines = handle.read().splitlines()
+                self.assertEqual(lines[0], 'genome ' + batch + '.fa')
+                self.assertEqual(os.path.realpath(batch + '.fa'), fasta)
+                self.assertIn('index="/tmp/index file.bai"', lines[2])
+                self.assertIn('goto chr1:1-100', lines)
+            finally:
+                viewer._removeBatchFiles(batch)
+            self.assertFalse(os.path.lexists(batch + '.fa'))
+
+    def test_roi_histogram_and_missing_histogram(self):
+        with tempfile.NamedTemporaryFile(mode='w', delete=False) as handle:
+            path = handle.name
+            handle.write('## HISTOGRAM\tjava.lang.Double\nBIN\tCoverageMult\tall_sets\n'
+                         '1\t1.0\t100\n2\t1.8\t20\n')
+        try:
+            self.assertEqual(self.viewer._readComplexityHistogram(path), [(1.0, 1.0), (2.0, 1.8)])
+            with open(path, 'w') as handle:
+                handle.write('## METRICS CLASS\tfoo\n')
+            with self.assertRaises(ValueError):
+                self.viewer._readComplexityHistogram(path)
+        finally:
+            os.unlink(path)
+
+    def test_single_and_paired_end_metrics_with_multiple_libraries(self):
+        with tempfile.NamedTemporaryFile(mode='w', delete=False) as handle:
+            path = handle.name
+            handle.write('## METRICS CLASS\tpicard.sam.DuplicationMetrics\n'
+                         'LIBRARY\tUNPAIRED_READS_EXAMINED\tREAD_PAIRS_EXAMINED\t'
+                         'UNPAIRED_READ_DUPLICATES\tREAD_PAIR_DUPLICATES\t'
+                         'READ_PAIR_OPTICAL_DUPLICATES\tPERCENT_DUPLICATION\n'
+                         'single\t100\t0\t20\t0\t0\t0.2\n'
+                         'paired\t0\t50\t0\t10\t0\t0.2\n\n')
+        try:
+            metrics = ProtPicard._readDuplicationMetrics(path)
+            self.assertEqual([row['LIBRARY'] for row in metrics], ['single', 'paired'])
+            self.assertEqual(ProtPicard._readDuplicationPercentages(path),
+                             [('single', 20.0), ('paired', 20.0)])
+            with self.assertRaises(ValueError):
+                self.viewer._readComplexityHistogram(path)
+        finally:
+            os.unlink(path)
+
+    def test_flagstat_counts_include_failed_qc(self):
+        data = ('100 + 5 in total (QC-passed reads + QC-failed reads)\n'
+                '90 + 4 primary\n3 + 0 secondary\n7 + 1 supplementary\n'
+                '20 + 2 duplicates\n70 + 3 primary mapped (80.00% : 90.00%)\n80 + 5 mapped (80.00% : 90.00%)\n'
+                '60 + 2 properly paired (60.00% : 40.00%)\n')
+        result = self.viewer._parseFlagstat(data)
+        self.assertEqual(result['total'], 105)
+        self.assertEqual(result['mapped'], 85)
+        self.assertEqual(result['duplicates'], 22)
+        self.assertEqual(self.viewer._flagstatRows(result, result)[5][1], '80.95%')
+
+    @patch('pwchem.viewers.viewer_picard.Plugin.getEnviron', return_value={})
+    @patch('pwchem.viewers.viewer_picard.Plugin.getEnvActivationCommand', return_value='true')
+    @patch('pwchem.viewers.viewer_picard.subprocess.Popen')
+    def test_flagstat_cache_invalidates_when_bam_changes(self, command, activation, environ):
+        command.return_value.returncode = 0
+        command.return_value.communicate.return_value = (('1 + 0 in total\n1 + 0 primary\n1 + 0 primary mapped\n0 + 0 secondary\n'
+                                '0 + 0 supplementary\n0 + 0 duplicates\n1 + 0 mapped\n'
+                                '0 + 0 properly paired\n'), '')
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'input.bam')
+            with open(path, 'w') as handle:
+                handle.write('bam')
+            self.viewer.protocol = SimpleNamespace(_getExtraPath=lambda: directory)
+            self.viewer._getFlagstat(path)
+            self.viewer._getFlagstat(path)
+            self.assertEqual(command.call_count, 1)
+            with open(path, 'a') as handle:
+                handle.write('changed')
+            self.viewer._getFlagstat(path)
+            self.assertEqual(command.call_count, 2)
+
+    @patch('pwchem.viewers.viewer_picard.EmPlotter')
+    def test_summary_draws_multiple_libraries(self, plotter):
+        rows = [{'LIBRARY': name, 'PERCENT_DUPLICATION': fraction,
+                 'UNPAIRED_READS_EXAMINED': '100', 'READ_PAIRS_EXAMINED': '0',
+                 'UNPAIRED_READ_DUPLICATES': str(int(fraction * 100)), 'READ_PAIR_DUPLICATES': '0',
+                 'READ_PAIR_OPTICAL_DUPLICATES': '0'} for name, fraction in [('A', 0.2), ('B', 0.0)]]
+        self.viewer.protocol = SimpleNamespace(_readDuplicationMetrics=lambda path: rows)
+        self.viewer._getMetricsPath = lambda: 'metrics'
+        self.viewer._showDuplicationSummary()
+        axis = plotter.return_value.getFigure.return_value.add_subplot.return_value
+        self.assertEqual(axis.barh.call_count, 3)
+        self.assertEqual(axis.table.call_count, 1)
+
+    @patch('pwchem.viewers.viewer_picard.EmPlotter')
+    def test_single_library_draws_stacked_bars(self, plotter):
+        row = {'LIBRARY': 'single', 'PERCENT_DUPLICATION': 0.2,
+               'UNPAIRED_READS_EXAMINED': '100', 'READ_PAIRS_EXAMINED': '0',
+               'UNPAIRED_READ_DUPLICATES': '20', 'READ_PAIR_DUPLICATES': '0',
+               'READ_PAIR_OPTICAL_DUPLICATES': '0'}
+        self.viewer.protocol = SimpleNamespace(_readDuplicationMetrics=lambda path: [row])
+        self.viewer._getMetricsPath = lambda: 'metrics'
+        axis = plotter.return_value.getFigure.return_value.add_subplot.return_value
+        self.viewer._showDuplicationSummary()
+        self.assertEqual(axis.barh.call_count, 2)
+        axis.pie.assert_not_called()
+
+    def test_actions_follow_operations_and_available_files(self):
+        class Flag:
+            def __init__(self, value):
+                self.value = value
+            def get(self):
+                return self.value
+        for add, mark, reorder in [(1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 1)]:
+            with self.subTest(add=add, mark=mark, reorder=reorder):
+                self.viewer.protocol = SimpleNamespace(
+                    addReadGroups=Flag(add), markDuplicates=Flag(mark), reorderBam=Flag(reorder),
+                    _getExtraPath=lambda name: 'header', readSamHeader=lambda path: ({'chr1': 10}, [], None),
+                    _readDuplicationMetrics=lambda path: [{'LIBRARY': 'A', 'PERCENT_DUPLICATION': 0.1,
+                        'UNPAIRED_READS_EXAMINED': '10', 'READ_PAIR_DUPLICATES': '0',
+                        'READ_PAIR_OPTICAL_DUPLICATES': '0'}])
+                self.viewer._getOutputAlignment = lambda: SimpleNamespace(hasIndexFile=lambda: False)
+                self.viewer._getMetricsPath = lambda: 'metrics'
+                self.viewer._readReferenceDictionary = lambda: {'chr1': 10}
+                self.viewer._readComplexityHistogram = lambda path: [(1, 1)]
+                actions = self.viewer._availableActions()
+                self.assertEqual('showReadGroups' in actions, bool(add))
+                self.assertEqual('showSequenceOrder' in actions, bool(reorder))
+                self.assertEqual('showMetricsFile' in actions, bool(mark))
+                self.assertEqual('plotLibraryComplexity' in actions, bool(mark))
+                self.viewer._readReferenceDictionary = lambda: (_ for _ in ()).throw(OSError('missing'))
+                self.viewer._readComplexityHistogram = lambda path: (_ for _ in ()).throw(ValueError('missing'))
+                actions = self.viewer._availableActions()
+                self.assertNotIn('showSequenceOrder', actions)
+                self.assertNotIn('plotLibraryComplexity', actions)
+
+
+if __name__ == '__main__':
+    unittest.main()

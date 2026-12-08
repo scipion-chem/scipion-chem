@@ -25,20 +25,21 @@
 # **************************************************************************
 
 import json
+import math
 import os
 import re
 import shlex
 import shutil
 
 from pyworkflow.protocol.params import (
-    BooleanParam, EnumParam, IntParam, PointerParam, StringParam
+    BooleanParam, EnumParam, IntParam, PathParam, PointerParam, StringParam
 )
 from pwem.protocols import EMProtocol
 
 from pwchem import Plugin
 from pwchem.constants import RNASEQ_DIC
 from pwchem.objects import AlignmentFile
-from pwchem.utils.utilsRNA import GATKPreparationMixin
+from pwchem.utils.utilsRNA import GATKPreparationMixin, findSetItem
 
 
 class ProtRNASeqAlignment(EMProtocol):
@@ -97,9 +98,9 @@ class ProtRNASeqAlignment(EMProtocol):
 
         The FASTA file is required. The GTF annotation is optional.
 
-    genomeIndex : int
-        Index of the Genome object selected from the input SetOfGenomes.
-        The genome can be selected using the associated wizard.
+    genomeIndex : str
+        Name of the Genome selected from the input SetOfGenomes, chosen with
+        the associated wizard. A zero-based number is also accepted.
 
     ----------------------------
     Alignment programs
@@ -189,7 +190,15 @@ class ProtRNASeqAlignment(EMProtocol):
     - HISAT2 creates the corresponding HISAT2 index files.
 
     The number of threads selected in the protocol is used during both genome
-    index generation and read alignment.
+    index generation and read alignment. STAR --genomeSAindexNbases is set to
+    min(14, log2(genome length) / 2 - 1), as recommended by the STAR manual,
+    so that small references (single chromosomes, test genomes) can be indexed.
+
+    As in the reference pipeline, which aligns every sample against a prebuilt
+    index, an existing STAR or HISAT2 index can be supplied instead
+    (useExistingIndex / existingIndex). It is used read-only and is never
+    removed. STAR sequence names and lengths are compared with the reference
+    FASTA index when one is available next to the FASTA.
 
     By default, genome index files are removed after successful execution to
     reduce disk usage. They can be preserved by enabling the
@@ -364,10 +373,10 @@ class ProtRNASeqAlignment(EMProtocol):
 
         form.addParam(
             'genomeIndex',
-            IntParam,
-            default=0,
+            StringParam,
             label='Genome: ',
-            help='Select the reference genome using the wizard.'
+            help='Reference genome of the set. Click the wand icon to choose it from the list of '
+                 'genome names; it can be left empty when the set contains a single genome.'
         )
 
 
@@ -461,9 +470,38 @@ class ProtRNASeqAlignment(EMProtocol):
         )
 
         form.addParam(
+            'useExistingIndex',
+            BooleanParam,
+            default=False,
+            label='Use an existing genome index: ',
+            help=(
+                'Reuse a genome index built previously for the same reference, '
+                'instead of building one for every sample. A retained index from '
+                'another execution of this protocol (Keep genome index = Yes, '
+                'extra/star_index or extra/hisat2_index) can be used.'
+            )
+        )
+
+        form.addParam(
+            'existingIndex',
+            PathParam,
+            condition='useExistingIndex',
+            label='Genome index: ',
+            help=(
+                'STAR: genome directory containing genomeParameters.txt, Genome, '
+                'SA, SAindex and chrNameLength.txt. HISAT2: index prefix '
+                '(path without .1.ht2) or a directory containing a single index. '
+                'The index is used read-only and is never removed by this protocol. '
+                'STAR sequence names and lengths are checked against the reference '
+                'FASTA index when it is available.'
+            )
+        )
+
+        form.addParam(
             'keepIntermediateFiles',
             BooleanParam,
             default=False,
+            condition='not useExistingIndex',
             label='Keep genome index: ',
             help=(
                 'Keep the STAR or HISAT2 genome index after the alignment. '
@@ -508,30 +546,7 @@ class ProtRNASeqAlignment(EMProtocol):
         self._writeJson(self._getReferenceInfoFile(), referenceInfo)
 
     def _getSelectedGenome(self):
-        genomeSet = self.inputGenomes.get()
-
-        if genomeSet is None:
-            raise RuntimeError('No SetOfGenomes selected.')
-
-        if genomeSet.getSize() == 0:
-            raise RuntimeError('The selected SetOfGenomes is empty.')
-
-        index = self.genomeIndex.get()
-
-        if index is None or index < 0 or index >= genomeSet.getSize():
-            raise RuntimeError(
-                'Genome index {} is out of range for a SetOfGenomes '
-                'containing {} genome(s).'.format(
-                    index,
-                    genomeSet.getSize()
-                )
-            )
-
-        for currentIndex, genome in enumerate(genomeSet):
-            if currentIndex == index:
-                return genome.clone()
-
-        raise RuntimeError('The selected Genome could not be retrieved.')
+        return findSetItem(self.inputGenomes.get(), self.genomeIndex.get(), 'genome')[1]
 
     def _getReferenceInfo(self):
         genome = self._getSelectedGenome()
@@ -580,12 +595,108 @@ class ProtRNASeqAlignment(EMProtocol):
             raise RuntimeError('Invalid reference inputs: ' + '; '.join(errors))
         referenceInfo = self._getReferenceInfo()
 
-        if self.aligner.get() == self.ALIGN_STAR:
+        if self.useExistingIndex.get():
+            indexInfo = self._useExistingIndex(referenceInfo)
+        elif self.aligner.get() == self.ALIGN_STAR:
             indexInfo = self._buildStarIndex(referenceInfo)
         else:
             indexInfo = self._buildHisat2Index(referenceInfo)
 
         self._writeJson(self._getIndexInfoFile(), indexInfo)
+
+    # -------------------------------------------------------
+    # Existing genome index
+    # -------------------------------------------------------
+
+    STAR_INDEX_FILES = ('genomeParameters.txt', 'Genome', 'SA', 'SAindex', 'chrNameLength.txt')
+
+    def _getExistingIndexPath(self):
+        path = (self.existingIndex.get() or '').strip()
+        return os.path.abspath(path) if path else ''
+
+    def _findHisat2Prefix(self, path):
+        """Return the HISAT2 prefix given a prefix or a directory with one index."""
+        if self._hasHisat2Index(path):
+            return path
+        if os.path.isdir(path):
+            prefixes = set()
+            for name in os.listdir(path):
+                match = re.fullmatch(r'(.+)\.1\.ht2l?', name)
+                if match and self._hasHisat2Index(os.path.join(path, match.group(1))):
+                    prefixes.add(os.path.join(path, match.group(1)))
+            if len(prefixes) == 1:
+                return prefixes.pop()
+        return None
+
+    def _validateExistingIndex(self, errors):
+        path = self._getExistingIndexPath()
+        if not path:
+            errors.append('Provide the existing genome index.')
+        elif self.aligner.get() == self.ALIGN_STAR:
+            missing = [name for name in self.STAR_INDEX_FILES
+                       if not self._isNonemptyFile(os.path.join(path, name))]
+            if missing:
+                errors.append('Existing STAR index lacks {}: {}'.format(', '.join(missing), path))
+        elif self._findHisat2Prefix(path) is None:
+            errors.append('No single complete HISAT2 index (.1.ht2 to .8.ht2) found at: {}'.format(path))
+
+    @staticmethod
+    def _readNameLengths(path, nameColumn=0, lengthColumn=1):
+        contigs = []
+        with open(path) as handle:
+            for line in handle:
+                fields = line.rstrip('\r\n').split('\t')
+                if len(fields) > max(nameColumn, lengthColumn) and fields[nameColumn]:
+                    contigs.append((fields[nameColumn], int(fields[lengthColumn])))
+        return contigs
+
+    def _checkStarIndexReference(self, indexDir, fastaFile):
+        """Compare STAR sequence names and lengths with the reference FASTA index."""
+        faiFile = fastaFile + '.fai'
+        if not GATKPreparationMixin.isCurrentIndex(faiFile, fastaFile):
+            self.warning('No current FASTA index next to the reference; the existing STAR '
+                         'index could not be compared with the reference sequences.')
+            return 'not checked (reference FASTA index unavailable)'
+        indexContigs = self._readNameLengths(os.path.join(indexDir, 'chrNameLength.txt'))
+        referenceContigs = self._readNameLengths(faiFile)
+        if dict(indexContigs) != dict(referenceContigs):
+            raise RuntimeError('The existing STAR index sequences (names or lengths) do not match '
+                               'the selected reference genome: {}'.format(indexDir))
+        return 'sequence names and lengths match the reference'
+
+    def _useExistingIndex(self, referenceInfo):
+        errors = []
+        self._validateExistingIndex(errors)
+        if errors:
+            raise RuntimeError('; '.join(errors))
+        path = self._getExistingIndexPath()
+        if self.aligner.get() == self.ALIGN_STAR:
+            check = self._checkStarIndexReference(path, referenceInfo['fastaFile'])
+            return {'aligner': 'STAR', 'indexPath': path, 'indexDirectory': path,
+                    'indexCommand': 'Existing STAR index: {} ({})'.format(path, check),
+                    'external': True}
+        prefix = self._findHisat2Prefix(path)
+        self.warning('HISAT2 index sequences are not compared with the reference; make sure '
+                     'the index was built from the selected genome.')
+        return {'aligner': 'HISAT2', 'indexPath': prefix, 'indexDirectory': os.path.dirname(prefix),
+                'indexCommand': 'Existing HISAT2 index: {} (not compared with the reference)'.format(prefix),
+                'external': True}
+
+    def _getIndexPath(self):
+        """Index used by the alignment, as recorded by buildIndexStep."""
+        return os.path.abspath(self._readJson(self._getIndexInfoFile())['indexPath'])
+
+    def _getStarSAindexNbases(self, fastaFile):
+        """STAR manual: min(14, log2(GenomeLength) / 2 - 1), needed for small genomes."""
+        faiFile = fastaFile + '.fai'
+        try:
+            if GATKPreparationMixin.isCurrentIndex(faiFile, fastaFile):
+                length = sum(length for _, length in self._readNameLengths(faiFile))
+            else:
+                length = os.path.getsize(fastaFile)
+        except (OSError, ValueError):
+            length = os.path.getsize(fastaFile)
+        return max(1, min(14, int(math.log2(max(length, 2)) / 2 - 1)))
 
     def _buildStarIndex(self, referenceInfo):
         indexDir = self._getExtraPath('star_index')
@@ -599,7 +710,8 @@ class ProtRNASeqAlignment(EMProtocol):
                 '--runMode genomeGenerate',
                 '--genomeDir {}'.format(self.quote(indexDir)),
                 '--genomeFastaFiles {}'.format(self.quote(referenceInfo['fastaFile'])),
-                '--runThreadN {}'.format(self.numberOfThreads.get())
+                '--runThreadN {}'.format(self.numberOfThreads.get()),
+                '--genomeSAindexNbases {}'.format(self._getStarSAindexNbases(referenceInfo['fastaFile']))
             ]
 
             gtfFile = referenceInfo.get('gtfFile')
@@ -738,7 +850,7 @@ class ProtRNASeqAlignment(EMProtocol):
             readFiles.append(self.quote(fastqObj.getFileName2()))
 
         args = [
-            '--genomeDir {}'.format(self.quote(os.path.abspath(self._getExtraPath('star_index')))),
+            '--genomeDir {}'.format(self.quote(self._getIndexPath())),
             '--readFilesIn {}'.format(' '.join(readFiles)),
             '--runThreadN {}'.format(self.numberOfThreads.get()),
             '--outSAMtype BAM SortedByCoordinate',
@@ -783,7 +895,7 @@ class ProtRNASeqAlignment(EMProtocol):
         sortThreads = max(0, threads - hisatThreads - 1)
 
         hisatArgs = [
-            '-x {}'.format(self.quote(os.path.abspath(self._getExtraPath('hisat2_index', 'genome')))),
+            '-x {}'.format(self.quote(self._getIndexPath())),
             '-p {}'.format(hisatThreads)
         ]
 
@@ -913,9 +1025,11 @@ class ProtRNASeqAlignment(EMProtocol):
         multiRate = self._toPercent(values.get('% of reads mapped to multiple loci'))
 
         mappedReads = uniqueReads + multiReads if uniqueReads is not None and multiReads is not None else None
-        # STAR's remainder includes reads mapped to too many loci as well as
-        # unmapped reads; it cannot be labelled as an unmapped read count.
-        unmappedReads = None
+        # STAR >= 2.7.10 reports unmapped counts by reason; reads mapped to too
+        # many loci are a separate category and are not counted as unmapped.
+        unmappedCounts = [self._toInt(values.get('Number of reads unmapped: {}'.format(reason)))
+                          for reason in ('too many mismatches', 'too short', 'other')]
+        unmappedReads = None if None in unmappedCounts else sum(unmappedCounts)
 
         mappingRate = self._percentage(mappedReads, totalReads)
         unmappedRate = self._percentage(unmappedReads, totalReads)
@@ -1152,7 +1266,8 @@ class ProtRNASeqAlignment(EMProtocol):
     # -------------------------------------------------------
 
     def cleanupStep(self):
-        if self.keepIntermediateFiles.get():
+        # An existing index belongs to the user or another protocol: never remove it.
+        if self.useExistingIndex.get() or self.keepIntermediateFiles.get():
             return
 
         directories = {self.ALIGN_STAR: 'star_index', self.ALIGN_HISAT2: 'hisat2_index'}
@@ -1216,6 +1331,8 @@ class ProtRNASeqAlignment(EMProtocol):
         self._validateFastq(errors)
         self._validateReference(errors)
         self._validateAlignmentParameters(errors)
+        if self.useExistingIndex.get():
+            self._validateExistingIndex(errors)
 
         return errors
 
@@ -1311,28 +1428,18 @@ class ProtRNASeqAlignment(EMProtocol):
     # Summary and methods
     # -------------------------------------------------------
     def _getAvailableGenomesSummary(self):
-        summary = []
-
         genomeSet = self.inputGenomes.get()
-
-        if genomeSet is None:
-            return summary
-
-        if genomeSet.getSize() == 0:
-            return summary
-
-        summary.append('Available genomes:')
-
+        if genomeSet is None or genomeSet.getSize() == 0:
+            return []
+        try:
+            selected = self._getSelectedGenome().getObjId()
+        except RuntimeError:
+            selected = None
+        summary = ['Available genomes (* selected):']
         for i, genome in enumerate(genomeSet):
-            summary.append(self._formatGenomeSummary(i, genome))
-
-        summary.extend([
-            '',
-            "Use the wizard next to 'Genome' to select "
-            "the reference genome.",
-            ''
-        ])
-
+            marker = '*' if genome.getObjId() == selected else ' '
+            summary.append('{} {}'.format(marker, self._formatGenomeSummary(i, genome)))
+        summary.extend(['', "Use the wizard next to 'Genome' to select the reference genome.", ''])
         return summary
 
     @staticmethod
@@ -1388,6 +1495,12 @@ class ProtRNASeqAlignment(EMProtocol):
 
         if output.hasReferenceGtf():
             summary.append('Annotation: {}'.format(output.getReferenceGtf()))
+
+        try:
+            summary.append('Genome index: {}'.format(
+                self._readJson(self._getIndexInfoFile()).get('indexCommand')))
+        except (OSError, ValueError):
+            pass
 
         return summary
 

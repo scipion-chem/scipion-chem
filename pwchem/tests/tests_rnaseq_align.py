@@ -21,433 +21,172 @@
 # * e-mail address 'scipion@cnb.csic.es'
 # ***************************************************************************
 
-import gzip
 import json
 import os
+import tempfile
+import unittest
+from itertools import islice
 
 from pyworkflow.tests import BaseTest, DataSet, setupTestProject
 
+from pwchem.objects import FastqFile
 from pwchem.protocols import (
     ProtImportFastq,
     ProtImportGenomes,
     ProtRNASeqAlignment
 )
+from pwchem.utils.utilsRNA import openFastq
 
 
 N_TEST_READS = 1000
 
 
+class TestAlignmentIndexHelpers(unittest.TestCase):
+    """Genome index reuse and STAR index sizing, without running aligners."""
+
+    def setUp(self):
+        self.work = tempfile.TemporaryDirectory()
+        self.addCleanup(self.work.cleanup)
+        self.protocol = ProtRNASeqAlignment(workingDir=self.work.name)
+        self.fasta = os.path.join(self.work.name, 'genome.fa')
+        with open(self.fasta, 'w') as handle:
+            handle.write('>chr1\n' + 'A' * 1000 + '\n')
+        self._writeFai([('chr1', 1000)])
+
+    def _writeFai(self, contigs):
+        with open(self.fasta + '.fai', 'w') as handle:
+            for name, length in contigs:
+                handle.write('{}\t{}\t6\t1000\t1001\n'.format(name, length))
+
+    def _starIndex(self, contigs):
+        index = os.path.join(self.work.name, 'star')
+        os.makedirs(index, exist_ok=True)
+        for name in ProtRNASeqAlignment.STAR_INDEX_FILES:
+            with open(os.path.join(index, name), 'w') as handle:
+                handle.write('x\n')
+        with open(os.path.join(index, 'chrNameLength.txt'), 'w') as handle:
+            handle.writelines('{}\t{}\n'.format(name, length) for name, length in contigs)
+        self.protocol.useExistingIndex.set(True)
+        self.protocol.existingIndex.set(index)
+        self.protocol.aligner.set(ProtRNASeqAlignment.ALIGN_STAR)
+        return index
+
+    def testSAindexNbasesFollowsStarManual(self):
+        self.assertEqual(self.protocol._getStarSAindexNbases(self.fasta), 3)
+        self._writeFai([('chr{}'.format(i), 130000000) for i in range(24)])
+        self.assertEqual(self.protocol._getStarSAindexNbases(self.fasta), 14)
+
+    def testExistingStarIndexIsValidatedAndChecked(self):
+        index = self._starIndex([('chr1', 1000)])
+        errors = []
+        self.protocol._validateExistingIndex(errors)
+        self.assertEqual(errors, [])
+        info = self.protocol._useExistingIndex({'fastaFile': self.fasta})
+        self.assertEqual(info['indexPath'], index)
+        self.assertTrue(info['external'])
+        os.remove(os.path.join(index, 'SA'))
+        self.protocol._validateExistingIndex(errors)
+        self.assertTrue(any('SA' in error for error in errors))
+
+    def testExistingStarIndexFromAnotherGenomeIsRejected(self):
+        self._starIndex([('chr1', 999)])
+        with self.assertRaises(RuntimeError):
+            self.protocol._useExistingIndex({'fastaFile': self.fasta})
+
+    def testExistingHisat2IndexFromDirectory(self):
+        index = os.path.join(self.work.name, 'hisat2')
+        os.makedirs(index)
+        for part in range(1, 9):
+            with open(os.path.join(index, 'genome.{}.ht2'.format(part)), 'w') as handle:
+                handle.write('x')
+        self.assertEqual(self.protocol._findHisat2Prefix(index), os.path.join(index, 'genome'))
+        os.remove(os.path.join(index, 'genome.8.ht2'))
+        self.assertIsNone(self.protocol._findHisat2Prefix(index))
+
+
 class TestRNASeqAlignment(BaseTest):
-    """Test RNA-seq alignment with STAR and HISAT2."""
+    """Align a reduced mouse FASTQ (chr1 reference) with STAR and HISAT2.
+
+    One species is enough: both aligners run the same code path for any
+    genome, and each extra species would build two more chr1 indexes.
+    """
 
     @classmethod
     def setUpClass(cls):
         setupTestProject(cls)
-
         cls.dataset = DataSet.getDataSet('genomics')
-        # Mouse
-        cls.mouseFastq = cls.dataset.getFile('mouseFastq')
-        cls.mouseGenomeFile = cls.dataset.getFile('mouseGenomeFile')
-        cls.mouseGtfFile = cls.dataset.getFile('mouseGtfFile')
 
-        # Human
-        cls.humanFastq = cls.dataset.getFile('humanFastqR1')
-        cls.humanGenomeFile = cls.dataset.getFile('humanGenomeFile')
-        cls.humanGtfFile = cls.dataset.getFile('humanGtfFile')
-
-    # ---------------------------------------------------------------------
-    # File helpers
-    # ---------------------------------------------------------------------
-
-    @staticmethod
-    def _openTextFile(fileName):
-        """Open plain-text or gzip-compressed files in text mode."""
-        if fileName.endswith('.gz'):
-            return gzip.open(fileName, 'rt')
-
-        return open(fileName, 'r')
-
-    def _createSmallFastq(self, fastqFile, species):
-        """
-        Create a reduced FASTQ containing the first N_TEST_READS reads.
-
-        FASTQ records contain four lines each, so the output contains at
-        most N_TEST_READS * 4 lines.
-        """
-        outputFastq = self.getOutputPath(
-            '{}_test.fastq'.format(species)
-        )
-
-        maxLines = N_TEST_READS * 4
-
-        with self._openTextFile(fastqFile) as inputFile, \
-                open(outputFastq, 'w') as outputFile:
-
-            for lineNumber, line in enumerate(inputFile):
-                if lineNumber >= maxLines:
-                    break
-
-                outputFile.write(line)
-
-        if not os.path.isfile(outputFastq):
-            raise RuntimeError(
-                'Reduced FASTQ was not created: {}'.format(
-                    outputFastq
-                )
-            )
-
-        if os.path.getsize(outputFastq) == 0:
-            raise RuntimeError(
-                'Reduced FASTQ is empty: {}'.format(
-                    outputFastq
-                )
-            )
-
-        return outputFastq
-
-    # ---------------------------------------------------------------------
-    # FASTQ import
-    # ---------------------------------------------------------------------
-
-    def _importFastq(self, fastqFile, sampleName):
-        """Import a reduced single-end FASTQ file."""
-        protocol = self.newProtocol(
-            ProtImportFastq,
-            objLabel='Import {}'.format(sampleName),
-            inputFastq1=fastqFile,
-            sampleName=sampleName,
-            isPaired=False,
-            runFastqc=False
-        )
-
-        self.launchProtocol(protocol)
-
-        self.assertTrue(
-            hasattr(protocol, 'outputFastq'),
-            'ProtImportFastq did not produce outputFastq.'
-        )
-
-        fastqObj = protocol.outputFastq
-
-        self.assertTrue(
-            os.path.isfile(fastqObj.getFileName()),
-            'Imported FASTQ file does not exist: {}'.format(
-                fastqObj.getFileName()
-            )
-        )
-
-        self.assertEqual(
-            fastqObj.getNumReads(),
-            N_TEST_READS
-        )
-
-        return fastqObj
-
-    # ---------------------------------------------------------------------
-    # Genome import
-    # ---------------------------------------------------------------------
-
-    def _importGenome(
-            self,
-            fastaFile,
-            gtfFile,
-            scientificName,
-            assembly,
-            release
-    ):
-        """Import a reduced reference genome as a SetOfGenomes."""
-
-        genomesData = [
-            {
-                'scientificName': scientificName,
-                'assembly': assembly,
-                'release': release,
-                'fastaFile': fastaFile,
-                'gtfFile': gtfFile
-            }
-        ]
-
-        protocol = self.newProtocol(
-            ProtImportGenomes,
-            objLabel='Import {} {}'.format(
-                scientificName,
-                assembly
-            ),
-            genomesData=json.dumps(genomesData)
-        )
-
-        self.launchProtocol(protocol)
-
-        self.assertTrue(
-            hasattr(protocol, 'referenceGenomes'),
-            'ProtImportGenomes did not produce referenceGenomes.'
-        )
-
-        genomeSet = protocol.referenceGenomes
-
-        self.assertEqual(
-            genomeSet.getSize(),
-            1
-        )
-
-        return genomeSet
-
-    # ---------------------------------------------------------------------
-    # Alignment checks
-    # ---------------------------------------------------------------------
-
-    def _checkAlignment(
-            self,
-            protocol,
-            alignerName,
-            sampleName,
-            referenceFasta,
-            referenceGtf
-    ):
-        """Check the alignment output and its basic properties."""
-
-        self.assertTrue(
-            hasattr(protocol, 'outputAlignment'),
-            '{} did not produce outputAlignment.'.format(
-                alignerName
-            )
-        )
-
-        output = protocol.outputAlignment
-
-        bamFile = output.getFileName()
-
-        self.assertTrue(
-            os.path.isfile(bamFile),
-            'BAM file was not created: {}'.format(bamFile)
-        )
-
-        self.assertGreater(
-            os.path.getsize(bamFile),
-            0,
-            'BAM file is empty: {}'.format(bamFile)
-        )
-
-        baiFile = output.getIndexFile()
-
-        self.assertTrue(
-            os.path.isfile(baiFile),
-            'BAI file was not created: {}'.format(baiFile)
-        )
-
-        self.assertGreater(
-            os.path.getsize(baiFile),
-            0,
-            'BAI file is empty: {}'.format(baiFile)
-        )
-
-        self.assertEqual(
-            output.getFormat(),
-            'BAM'
-        )
-
-        self.assertEqual(
-            output.getSampleName(),
-            sampleName
-        )
-
-        self.assertEqual(
-            output.getAligner(),
-            alignerName
-        )
-
-        self.assertTrue(
-            output.isSorted()
-        )
-
-        self.assertTrue(
-            output.isIndexed()
-        )
-
-        self.assertEqual(
-            os.path.abspath(output.getReferenceFasta()),
-            os.path.abspath(referenceFasta)
-        )
-
-        if referenceGtf:
-            self.assertEqual(
-                os.path.abspath(output.getReferenceGtf()),
-                os.path.abspath(referenceGtf)
-            )
-
-        self._checkStatistics(output)
-
-    def _checkStatistics(self, output):
-        """Check basic alignment statistics."""
-        totalReads = output.getTotalReads()
-        mappedReads = output.getMappedReads()
-        unmappedReads = output.getUnmappedReads()
-        mappingRate = output.getMappingRate()
-
-        self.assertGreater(
-            totalReads,
-            0
-        )
-
-        self.assertGreaterEqual(
-            mappedReads,
-            0
-        )
-
-        self.assertGreaterEqual(
-            unmappedReads,
-            0
-        )
-
-        self.assertGreaterEqual(
-            mappingRate,
-            0.0
-        )
-
-        self.assertLessEqual(
-            mappingRate,
-            100.0
-        )
-
-        self.assertEqual(
-            mappedReads + unmappedReads,
-            totalReads
-        )
-
-    # ---------------------------------------------------------------------
-    # Species test
-    # ---------------------------------------------------------------------
-
-    def _testSpecies(
-            self,
-            species,
-            fastqFile,
-            fastaFile,
-            gtfFile,
-            scientificName,
-            assembly,
-            release
-    ):
-        """
-        Test STAR and HISAT2 using the same test dataset.
-
-        The reference genome already contains one chromosome. The FASTQ
-        is reduced to N_TEST_READS reads and reused for STAR and HISAT2.
-        """
-        # -------------------------------------------------------------
-        # Import reference once
-        # -------------------------------------------------------------
-
-        genomeSet = self._importGenome(
-            fastaFile,
-            gtfFile,
-            scientificName,
-            assembly,
-            release
-        )
-
-        genome = genomeSet.getFirstItem()
-
-        # -------------------------------------------------------------
-        # Reduce FASTQ once
-        # -------------------------------------------------------------
-
-        smallFastq = self._createSmallFastq(
-            fastqFile,
-            species
-        )
-
-        # -------------------------------------------------------------
-        # Import FASTQ once
-        # -------------------------------------------------------------
-
-        sampleName = '{}_single'.format(species)
-
-        fastqObj = self._importFastq(
-            smallFastq,
-            sampleName
-        )
-
-        # -------------------------------------------------------------
-        # Run both aligners
-        # -------------------------------------------------------------
-
-        aligners = (
-            (
-                ProtRNASeqAlignment.ALIGN_STAR,
-                'STAR'
-            ),
-            (
-                ProtRNASeqAlignment.ALIGN_HISAT2,
-                'HISAT2'
-            )
-        )
-
-        for aligner, alignerName in aligners:
-
-            print(
-                '\nRNA-seq alignment: {} {} single-end'
-                .format(
-                    alignerName,
-                    species
-                )
-            )
-
-            protocol = self.newProtocol(
-                ProtRNASeqAlignment,
-                objLabel='{} {} alignment'.format(
-                    alignerName,
-                    species
-                ),
-                genomeIndex=0,
-                aligner=aligner,
-                rnaStrandness=0,
-                keepIntermediateFiles=False,
-                numberOfThreads=4,
-                numberOfMpi=1
-            )
-
-            protocol.inputFastq.set(
-                fastqObj
-            )
-
-            protocol.inputGenomes.set(
-                genomeSet
-            )
-
-            self.launchProtocol(protocol)
-
-            self._checkAlignment(
-                protocol,
-                alignerName,
-                sampleName,
-                genome.getFastaFile(),
-                genome.getGtfFile()
-            )
-
-    # ---------------------------------------------------------------------
-    # Test
-    # ---------------------------------------------------------------------
+    def _importInputs(self):
+        fastq = self.getOutputPath('mouse_test.fastq')
+        with openFastq(self.dataset.getFile('mouseFastq')) as source, open(fastq, 'w') as target:
+            target.writelines(islice(source, N_TEST_READS * 4))
+        reads = self.newProtocol(ProtImportFastq, objLabel='Import mouse_single', inputFastq1=fastq,
+                                 sampleName='mouse_single', isPaired=False, runFastqc=False)
+        self.launchProtocol(reads)
+        self.assertEqual(reads.outputFastq.getNumReads(), N_TEST_READS)
+        genomes = self.newProtocol(ProtImportGenomes, objLabel='Import Mus musculus GRCm39', genomesData=json.dumps([{
+            'scientificName': 'Mus musculus', 'assembly': 'GRCm39', 'release': 'test',
+            'fastaFile': self.dataset.getFile('mouseGenomeFile'), 'gtfFile': self.dataset.getFile('mouseGtfFile')}]))
+        self.launchProtocol(genomes)
+        self.assertEqual(genomes.referenceGenomes.getSize(), 1)
+        return reads.outputFastq, genomes.referenceGenomes
+
+    def _checkAlignment(self, output, alignerName, genome):
+        for path in (output.getFileName(), output.getIndexFile()):
+            self.assertTrue(os.path.isfile(path) and os.path.getsize(path) > 0, 'Missing or empty: {}'.format(path))
+        self.assertEqual(output.getFormat(), 'BAM')
+        self.assertEqual(output.getSampleName(), 'mouse_single')
+        self.assertEqual(output.getAligner(), alignerName)
+        self.assertTrue(output.isSorted() and output.isIndexed())
+        self.assertEqual(os.path.abspath(output.getReferenceFasta()), os.path.abspath(genome.getFastaFile()))
+        self.assertEqual(os.path.abspath(output.getReferenceGtf()), os.path.abspath(genome.getGtfFile()))
+        self.assertGreater(output.getTotalReads(), 0)
+        self.assertIsNotNone(output.getUnmappedReads())
+        # STAR reports reads mapped to too many loci apart from mapped and unmapped reads.
+        self.assertLessEqual(output.getMappedReads() + output.getUnmappedReads(), output.getTotalReads())
+        self.assertTrue(0.0 <= output.getMappingRate() <= 100.0)
 
     def testRNASeqAlignment(self):
-        """Test STAR and HISAT2 with mouse and human RNA-seq data."""
+        """Run STAR and HISAT2 on the same imported FASTQ and genome."""
+        reads, genomes = self._importInputs()
+        for aligner, alignerName in ((ProtRNASeqAlignment.ALIGN_STAR, 'STAR'),
+                                     (ProtRNASeqAlignment.ALIGN_HISAT2, 'HISAT2')):
+            with self.subTest(aligner=alignerName):
+                protocol = self.newProtocol(
+                    ProtRNASeqAlignment, objLabel='{} mouse alignment'.format(alignerName), genomeIndex=0,
+                    aligner=aligner, rnaStrandness=0, keepIntermediateFiles=False,
+                    numberOfThreads=4, numberOfMpi=1)
+                protocol.inputFastq.set(reads)
+                protocol.inputGenomes.set(genomes)
+                self.launchProtocol(protocol)
+                self.assertTrue(hasattr(protocol, 'outputAlignment'), '{} produced no output'.format(alignerName))
+                self._checkAlignment(protocol.outputAlignment, alignerName, genomes.getFirstItem())
 
-        self._testSpecies(
-            species='mouse',
-            fastqFile=self.mouseFastq,
-            fastaFile=self.mouseGenomeFile,
-            gtfFile=self.mouseGtfFile,
-            scientificName='Mus musculus',
-            assembly='GRCm39',
-            release='test'
-        )
 
-        self._testSpecies(
-            species='human',
-            fastqFile=self.humanFastq,
-            fastaFile=self.humanGenomeFile,
-            gtfFile=self.humanGtfFile,
-            scientificName='Homo sapiens',
-            assembly='GRCh38',
-            release='test'
-        )
+class TestAlignmentStatistics(unittest.TestCase):
+    def test_paired_hisat_keeps_discordant_separate(self):
+        with tempfile.TemporaryDirectory() as work:
+            protocol = ProtRNASeqAlignment(workingDir=work)
+            os.makedirs(protocol._getExtraPath(), exist_ok=True)
+            fastq = FastqFile()
+            fastq.setIsPaired(True)
+            protocol.inputFastq.set(fastq)
+            with open(protocol._getExtraPath('hisat2_alignment.log'), 'w') as handle:
+                handle.write('100 reads; of these:\n  100 (100.00%) were paired; of these:\n'
+                             '  40 (40.00%) aligned concordantly exactly 1 time\n'
+                             '  10 (10.00%) aligned concordantly >1 times\n'
+                             '  5 (10.00%) aligned discordantly 1 time\n'
+                             '75.00% overall alignment rate\n')
+            stats = protocol._parseHisat2Statistics()
+            self.assertEqual(stats['mappedReads'], 50)
+            self.assertIsNone(stats['unmappedReads'])
+            self.assertEqual(stats['discordantPairs'], 5)
+            self.assertEqual(stats['overallAlignmentRate'], 75.0)
+            self.assertEqual(stats['unit'], 'pairs')
+
+    def test_missing_values_are_not_zero(self):
+        protocol = ProtRNASeqAlignment()
+        self.assertIsNone(protocol._toInt('bad'))
+        self.assertIsNone(protocol._toPercent(None))
+        self.assertIsNone(protocol._percentage(None, 100))
+        self.assertEqual(protocol._toInt('0'), 0)

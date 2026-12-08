@@ -32,8 +32,9 @@ import shutil
 import stat
 import struct
 import tempfile
+import zipfile
 import zlib
-from itertools import zip_longest
+from itertools import islice, zip_longest
 
 from pwchem import Plugin
 from pwchem.constants import CUFFLINKS_DIC, RNASEQ_DIC
@@ -41,6 +42,9 @@ from pwchem.utils import assertHandle
 
 
 HTML_EXTENSION = '.html'
+# Records whose format and mate identifiers are checked before running the
+# whole-file tools (FastQC, STAR); these tools reject later inconsistencies.
+FASTQ_HEAD_RECORDS = 10000
 
 
 def openFastq(fn):
@@ -49,7 +53,7 @@ def openFastq(fn):
     return gzip.open(fn, 'rt') if fn.endswith('.gz') else open(fn, 'r')
 
 
-def _fastqRecords(fn):
+def iterFastqRecords(fn):
     """Stream validated four-line records as header and sequence length."""
     try:
         with openFastq(fn) as handle:
@@ -72,6 +76,110 @@ def _fastqRecords(fn):
         raise RuntimeError('Could not read FASTQ {}: {}'.format(fn, error)) from error
 
 
+def getMateIdentifier(header, mate, record):
+    """Return the read identifier without mate markers, checking that they match the mate."""
+    fields = header[1:].split()
+    if not fields:
+        raise RuntimeError('Empty FASTQ identifier at record {}.'.format(record))
+    identifier = fields[0]
+    markers = []
+    if identifier.endswith(('/1', '/2')):
+        markers.append(int(identifier[-1]))
+        identifier = identifier[:-2]
+    if len(fields) > 1 and re.match(r'^[12]:', fields[1]):
+        markers.append(int(fields[1][0]))
+    if not identifier or any(marker != mate for marker in markers):
+        raise RuntimeError('Invalid mate identifier for R{} at record {}: {}'.format(mate, record, header.strip()))
+    return identifier
+
+
+def iterFastqPairs(fn1, fn2, limit=None):
+    """Yield (record number, (R1 record, R2 record)) checking mate identity and order."""
+    records = [islice(iterFastqRecords(fn), limit) for fn in (fn1, fn2)]
+    for count, pair in enumerate(zip_longest(*records), 1):
+        if None in pair:
+            raise RuntimeError('Paired FASTQ files have different number of reads at record {}.'.format(count))
+        ids = [getMateIdentifier(header, mate, count) for mate, (header, _) in enumerate(pair, 1)]
+        if ids[0] != ids[1]:
+            raise RuntimeError('Paired FASTQ identifiers differ at record {}: {} != {}'.format(count, *ids))
+        yield count, pair
+
+
+def checkFastqHead(fn1, fn2=None, records=FASTQ_HEAD_RECORDS):
+    """Fast check of the first records: FASTQ format and, for pairs, mate identifiers.
+
+    Returns the number of records checked (0 for an empty file).
+    """
+    if fn2 is None:
+        return sum(1 for _ in islice(iterFastqRecords(fn1), records))
+    count = 0
+    for count, _ in iterFastqPairs(fn1, fn2, records):
+        pass
+    return count
+
+
+def countFastqRecords(fn, records=FASTQ_HEAD_RECORDS):
+    """Count records by counting lines (disk speed) and estimate the mean length.
+
+    The mean length is computed from the first records. The line count must be
+    a multiple of four (standard four-line FASTQ).
+    """
+    lines = 0
+    last = b'\n'
+    try:
+        with (gzip.open(fn, 'rb') if os.fspath(fn).endswith('.gz') else open(fn, 'rb')) as handle:
+            for chunk in iter(lambda: handle.read(16 * 1024 * 1024), b''):
+                lines += chunk.count(b'\n')
+                last = chunk[-1:]
+    except (OSError, EOFError, zlib.error) as error:
+        raise RuntimeError('Could not read FASTQ {}: {}'.format(fn, error)) from error
+    if last != b'\n':
+        lines += 1
+    if lines % 4:
+        raise RuntimeError('Truncated FASTQ {}: {} lines is not a multiple of four.'.format(fn, lines))
+    lengths = [length for _, length in islice(iterFastqRecords(fn), records)]
+    return lines // 4, int(round(sum(lengths) / len(lengths))) if lengths else 0
+
+
+def iterFastqcModuleRows(lines):
+    """Yield (module name, tab-separated fields) for the data rows of fastqc_data.txt."""
+    module = None
+    for line in lines:
+        if line.startswith('>>'):
+            module = None if line.startswith('>>END_MODULE') else line[2:].split('\t')[0]
+        elif not line.startswith('#'):
+            yield module, line.split('\t')
+
+
+def readFastqcStats(htmlReport):
+    """Read the number of sequences and the mean length from a FastQC report.
+
+    Uses fastqc_data.txt inside the ZIP kept beside the HTML report. The mean is
+    exact for fixed-length reads and uses bin midpoints for length ranges.
+    """
+    archive = htmlReport[:-len(HTML_EXTENSION)] + '.zip'
+    name = os.path.basename(archive)[:-len('.zip')]
+    try:
+        with zipfile.ZipFile(archive) as handle:
+            data = handle.read(name + '/fastqc_data.txt').decode('utf-8').splitlines()
+    except (OSError, KeyError, zipfile.BadZipFile) as error:
+        raise RuntimeError('Could not read FastQC data from {}: {}'.format(archive, error)) from error
+    modules = iterFastqcModuleRows(data)
+    total = None
+    weighted = counted = 0.0
+    for module, fields in modules:
+        if module == 'Basic Statistics' and fields[0] == 'Total Sequences':
+            total = int(fields[1])
+        elif module == 'Sequence Length Distribution' and len(fields) == 2:
+            bounds = [int(value) for value in fields[0].split('-')]
+            count = float(fields[1])
+            weighted += count * sum(bounds) / len(bounds)
+            counted += count
+    if total is None:
+        raise RuntimeError('FastQC report does not contain Total Sequences: {}'.format(archive))
+    return total, int(round(weighted / counted)) if counted else 0
+
+
 def getPairedFastqStats(fn1, fn2):
     """Validate mate identity and order while computing the two file statistics.
 
@@ -81,28 +189,9 @@ def getPairedFastqStats(fn1, fn2):
     """
     totals = [0, 0]
     count = 0
-    for pair in zip_longest(_fastqRecords(fn1), _fastqRecords(fn2)):
-        count += 1
-        if None in pair:
-            raise RuntimeError('Paired FASTQ files have different number of reads at record {}.'.format(count))
-        ids = []
-        for mate, (header, length) in enumerate(pair, 1):
-            fields = header[1:].split()
-            if not fields:
-                raise RuntimeError('Empty FASTQ identifier at record {}.'.format(count))
-            identifier = fields[0]
-            markers = []
-            if identifier.endswith(('/1', '/2')):
-                markers.append(int(identifier[-1]))
-                identifier = identifier[:-2]
-            if len(fields) > 1 and re.match(r'^[12]:', fields[1]):
-                markers.append(int(fields[1][0]))
-            if not identifier or any(marker != mate for marker in markers):
-                raise RuntimeError('Invalid mate identifier for R{} at record {}: {}'.format(mate, count, header.strip()))
-            ids.append(identifier)
-            totals[mate - 1] += length
-        if ids[0] != ids[1]:
-            raise RuntimeError('Paired FASTQ identifiers differ at record {}: {} != {}'.format(count, *ids))
+    for count, pair in iterFastqPairs(fn1, fn2):
+        totals[0] += pair[0][1]
+        totals[1] += pair[1][1]
     return [(count, int(round(total / count)) if count else 0) for total in totals]
 
 
@@ -116,7 +205,7 @@ def getFastqStats(fn):
     An empty file returns (0, 0), including an empty gzip stream.
     """
     numReads = totalLength = 0
-    for _, length in _fastqRecords(fn):
+    for _, length in iterFastqRecords(fn):
         numReads += 1
         totalLength += length
     return numReads, int(round(totalLength / numReads)) if numReads else 0
@@ -167,7 +256,9 @@ def runFastqc(protocol, fastqFiles):
                 reports.append(os.path.join(target, name + HTML_EXTENSION))
         return reports
     with tempfile.TemporaryDirectory(prefix='run_', dir=outDir) as tmpDir:
-        arguments = ' '.join(shlex.quote(path) for path in ['-o', tmpDir, *fastqFiles])
+        # One FastQC thread per file: R1 and R2 are analysed in parallel.
+        arguments = ' '.join(shlex.quote(str(value)) for value in
+                             ['-t', len(fastqFiles), '-o', tmpDir, *fastqFiles])
         Plugin.runCondaCommand(protocol, arguments, RNASEQ_DIC, 'fastqc')
         publishFastqcReports(reportNames, tmpDir, outDir)
     return [os.path.join(outDir, name + HTML_EXTENSION) for name in reportNames]
@@ -204,6 +295,51 @@ def publishFastqcReports(reportNames, tmpDir, outDir):
                 os.replace(source, target)
             elif extension == '.zip' and os.path.isfile(target):
                 os.remove(target)
+
+
+def getSetItemLabel(item):
+    """Descriptive label of a Genome, VCFFile or similar item, used to select it by name."""
+    parts = []
+    for getterName in ('getScientificName', 'getAssembly', 'getRelease', 'getSource', 'getDatabase'):
+        value = getattr(item, getterName)() if hasattr(item, getterName) else None
+        if value:
+            parts.append(str(value))
+    filename = item.getFileName() if hasattr(item, 'getFileName') else None
+    if filename:
+        parts.append(os.path.basename(filename))
+    return ' - '.join(parts) or 'item'
+
+
+def findSetItem(inputSet, selection, description):
+    """Return (position, item clone) chosen by label.
+
+    A number is accepted as a zero-based position, as stored by protocols
+    created before items were selected by name. An empty selection is valid
+    only when the set contains a single item.
+    """
+    if inputSet is None:
+        raise RuntimeError('No set of {}s selected.'.format(description))
+    items = [item.clone() for item in inputSet]
+    if not items:
+        raise RuntimeError('The selected set of {}s is empty.'.format(description))
+    value = '' if selection is None else str(selection).strip()
+    if not value:
+        if len(items) == 1:
+            return 0, items[0]
+        raise RuntimeError('Select the {} with the wizard (wand icon next to the field).'.format(description))
+    if value.isdigit():
+        position = int(value)
+        if position >= len(items):
+            raise RuntimeError('{} number {} is out of range for a set of {} item(s).'.format(
+                description.capitalize(), position, len(items)))
+        return position, items[position]
+    matches = [(position, item) for position, item in enumerate(items) if getSetItemLabel(item) == value]
+    if not matches:
+        raise RuntimeError('{} "{}" is not in the input set; select it again with the wizard.'.format(
+            description.capitalize(), value))
+    if len(matches) > 1:
+        raise RuntimeError('Several {}s are labelled "{}"; they cannot be told apart.'.format(description, value))
+    return matches[0]
 
 
 def assertOutputExists(test, protocol, output):

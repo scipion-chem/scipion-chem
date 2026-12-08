@@ -107,16 +107,8 @@ class ProtImportGenomes(EMProtocol):
         name = '_'.join(part for part in parts if part)
         return re.sub(r'[^\w.-]+', '_', name).strip('._-') or 'genome'
 
-    def _createGenome(self, genomeData, safeName):
-        genome = Genome()
-        for field, setter in (('scientificName', genome.setScientificName),
-                              ('assembly', genome.setAssembly), ('release', genome.setRelease)):
-            if genomeData[field]:
-                setter(genomeData[field])
-        genome.setSource('Imported')
-        genome.setAssemblyAccession(genomeData.get('assemblyAccession') or None)
-        genome.setAnnotationRelease(genomeData.get('annotationRelease') or genomeData.get('release') or None)
-
+    def _importGenomeFiles(self, genomeData, safeName):
+        """Copy, validate and index the genome files; return their paths and validation info."""
         fastaFile = genomeData['fastaFile']
         extension = os.path.splitext(fastaFile[:-3] if fastaFile.lower().endswith('.gz') else fastaFile)[1]
         if extension.lower() not in ('.fa', '.fasta', '.fna'):
@@ -138,6 +130,19 @@ class ProtImportGenomes(EMProtocol):
             os.replace(stagedFasta + '.fai', importedFasta + '.fai')
             if stagedGtf:
                 os.replace(stagedGtf, importedGtf)
+        return importedFasta, importedGtf, info
+
+    def _createGenome(self, genomeData, safeName):
+        genome = Genome()
+        for field, setter in (('scientificName', genome.setScientificName),
+                              ('assembly', genome.setAssembly), ('release', genome.setRelease)):
+            if genomeData[field]:
+                setter(genomeData[field])
+        genome.setSource('Imported')
+        genome.setAssemblyAccession(genomeData.get('assemblyAccession') or None)
+        genome.setAnnotationRelease(genomeData.get('annotationRelease') or genomeData.get('release') or None)
+
+        importedFasta, importedGtf, info = self._importGenomeFiles(genomeData, safeName)
         genome.setFastaFile(importedFasta)
         if importedGtf:
             genome.setGtfFile(importedGtf)

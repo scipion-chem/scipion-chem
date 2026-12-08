@@ -23,6 +23,11 @@
 
 import json
 import os
+import gzip
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
 
 from pyworkflow.tests import BaseTest, DataSet, setupTestProject
 
@@ -280,3 +285,40 @@ class TestImportGenomes(BaseTest):
             extraPath,
             cwd=protocol.getWorkingDir()
         )
+
+
+class TestImportGenomeIntegrity(unittest.TestCase):
+    def test_compressed_inputs_and_duplicate_sequences(self):
+        with tempfile.TemporaryDirectory() as work:
+            fasta = os.path.join(work, 'input.fa.gz')
+            gtf = os.path.join(work, 'input.gtf.gz')
+            with gzip.open(fasta, 'wt') as handle:
+                handle.write('>chr1\nACGTN\n')
+            with gzip.open(gtf, 'wt') as handle:
+                handle.write('chr1\tsource\texon\t1\t4\t.\t+\t.\tgene_id "g"; transcript_id "t";\n')
+            protocol = ProtImportGenomes(workingDir=work)
+            os.makedirs(protocol._getExtraPath(), exist_ok=True)
+            entry = protocol._normalizeGenomeEntry({'fastaFile': fasta, 'gtfFile': gtf}, 1)
+            def index(path):
+                subprocess.run(['/home/nap/miniconda3/envs/rnaseq-1.0/bin/samtools', 'faidx', path], check=True)
+            with patch.object(protocol, '_createFastaIndex', side_effect=index):
+                genome = protocol._createGenome(entry, 'test')
+            self.assertEqual(genome.getSequenceCount(), 1)
+            self.assertEqual(genome.getGenomeLength(), 5)
+            self.assertTrue(os.path.isfile(genome.getFastaFile() + '.fai'))
+            self.assertTrue(genome.hasGtfFile())
+            with gzip.open(fasta, 'wt') as handle:
+                handle.write('>chr1\nACGT\n>chr1\nACGT\n')
+            with patch.object(protocol, '_createFastaIndex', side_effect=index):
+                with self.assertRaisesRegex(RuntimeError, 'Duplicate'):
+                    protocol._createGenome(entry, 'duplicate')
+
+    def test_truncated_gzip_is_rejected(self):
+        with tempfile.TemporaryDirectory() as work:
+            source, target = os.path.join(work, 'input.gz'), os.path.join(work, 'copy.fa')
+            with gzip.open(source, 'wb') as handle:
+                handle.write(b'>chr1\nACGT\n')
+            with open(source, 'rb+') as handle:
+                handle.truncate(os.path.getsize(source) - 5)
+            with self.assertRaises(RuntimeError):
+                ProtImportGenomes._copyInput(source, target)

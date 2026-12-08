@@ -21,10 +21,18 @@
 # * e-mail address 'scipion@cnb.csic.es'
 # ***************************************************************************
 
+import gzip
+import os
+from itertools import islice
+
 from pyworkflow.tests import BaseTest, DataSet, setupTestProject
 
 from pwchem.protocols import ProtImportFastq, ProtFastpFilter
 from pwchem.utils import assertHandle
+from pwchem.utils.utilsRNA import openFastq
+
+
+N_TEST_READS = 1000
 
 
 class TestFastpFilter(BaseTest):
@@ -47,6 +55,13 @@ class TestFastpFilter(BaseTest):
             'humanFastqR2'
         )
 
+    def _subset(self, path):
+        """First reads of a dataset FASTQ (gzip), enough to exercise fastp."""
+        subset = self.getOutputPath(os.path.basename(path))
+        with openFastq(path) as source, gzip.open(subset, 'wt') as target:
+            target.writelines(islice(source, N_TEST_READS * 4))
+        return subset
+
     def _importFastq(self, sampleName, isPaired):
         kwargs = {
             'sampleName': sampleName,
@@ -55,10 +70,10 @@ class TestFastpFilter(BaseTest):
         }
 
         if isPaired:
-            kwargs['inputFastq1'] = self.humanFastqR1
-            kwargs['inputFastq2'] = self.humanFastqR2
+            kwargs['inputFastq1'] = self._subset(self.humanFastqR1)
+            kwargs['inputFastq2'] = self._subset(self.humanFastqR2)
         else:
-            kwargs['inputFastq1'] = self.mouseFastq
+            kwargs['inputFastq1'] = self._subset(self.mouseFastq)
 
         protImport = self.newProtocol(
             ProtImportFastq,

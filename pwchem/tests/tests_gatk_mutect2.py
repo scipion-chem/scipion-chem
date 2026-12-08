@@ -25,18 +25,60 @@ import gzip
 import json
 import os
 import shlex
+import tempfile
+import unittest
 from itertools import islice
+from unittest.mock import patch
 
 from pyworkflow.tests import BaseTest, DataSet, setupTestProject
 
+from pwchem.objects import AlignmentFile, VCFFile
 from pwchem.protocols import (
     ProtGATK, ProtGATKMutect2, ProtImportFastq, ProtImportGenomes,
     ProtImportVCF, ProtPicard, ProtRNASeqAlignment
 )
 from pwchem.utils.utilsRNA import getFastqStats, openFastq
+from pwchem.viewers.viewer_variants import summarizeVcf, substitutionClass, vcfTableRows
 
 
 N_TEST_READS = 1000
+
+
+class TestMutect2ViewerStatistics(unittest.TestCase):
+    """VCF statistics shown by the Mutect2 viewer, on a synthetic tumor-normal VCF."""
+
+    VCF = ('##fileformat=VCFv4.2\n'
+           '#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tnormalS\ttumorS\n'
+           '1\t10\t.\tA\tG\t.\tPASS\t.\tGT:AD:AF:DP\t0/0:20,0:0.01:20\t0/1:10,10:0.5:20\n'
+           '1\t20\t.\tC\tA\t.\tweak_evidence\t.\tGT:AD:AF:DP\t0/0:30,0:0.01:30\t0/1:8,2:0.2:10\n'
+           '1\t30\t.\tAT\tA\t.\tPASS\t.\tGT:AD:DP\t0/0:5,0:5\t0/1:3,1:4\n')
+
+    def setUp(self):
+        self.work = tempfile.TemporaryDirectory()
+        self.addCleanup(self.work.cleanup)
+        self.path = os.path.join(self.work.name, 'calls.vcf.gz')
+        with gzip.open(self.path, 'wt') as handle:
+            handle.write(self.VCF)
+
+    def testSummaryUsesTumorSample(self):
+        stats = summarizeVcf(self.path, 'tumorS', 'normalS')
+        self.assertEqual(stats['records'], 3)
+        self.assertEqual(stats['pass'], 2)
+        self.assertEqual(dict(stats['types']), {'SNV': 2, 'Deletion': 1})
+        self.assertEqual((stats['transitions'], stats['transversions']), (1, 1))
+        self.assertEqual(stats['tumorAF'], [0.5, 0.2, 0.25])
+        self.assertEqual(stats['tumorDP'], [20.0, 10.0, 4.0])
+        self.assertEqual(stats['normalAF'], [0.01, 0.01, 0.0])
+
+    def testSubstitutionsArePyrimidineCentred(self):
+        self.assertEqual(substitutionClass('A', 'G'), 'T>C')
+        self.assertEqual(substitutionClass('G', 'A'), 'C>T')
+        self.assertEqual(substitutionClass('C', 'A'), 'C>A')
+
+    def testTableRows(self):
+        columns, rows = vcfTableRows(self.path, 'tumorS', 'normalS')
+        self.assertEqual(columns[-4:], ['Tumor AF', 'Tumor DP', 'Normal AF', 'Normal DP'])
+        self.assertEqual(rows[2][4:8], ['Deletion', 'PASS', '0.250', '4'])
 
 
 class TestGATKMutect2(BaseTest):
@@ -254,3 +296,66 @@ class TestGATKMutect2(BaseTest):
         protocol.useGermlineResource.set(False)
         protocol.usePanelOfNormals.set(True)
         self.assertTrue(any('pon resource:' in error for error in protocol._validate()))
+
+
+class TestGATKPreparation(unittest.TestCase):
+    def test_known_sites_metadata_rejects_mismatched_species_and_assembly(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = os.path.join(work, 'known.vcf')
+            with open(path, 'w') as handle:
+                handle.write('##fileformat=VCFv4.2\n')
+            alignment = AlignmentFile(referenceScientificName='Homo sapiens', referenceAssembly='GRCh38')
+            vcf = VCFFile(filename=path, scientificName='Mus musculus', assembly='GRCm39')
+            protocol = ProtGATK(workingDir=work)
+            protocol.inputAlignment.set(alignment)
+            with patch.object(protocol, '_getKnownSitesFile', return_value=path), \
+                    patch.object(protocol, '_getSelectedVCF', return_value=vcf):
+                self.assertEqual(len(protocol._validateKnownSites()), 2)
+
+    def test_recalibration_model_from_previous_attempt_is_removed(self):
+        with tempfile.TemporaryDirectory() as work:
+            protocol = ProtGATK(workingDir=work)
+            os.makedirs(protocol._getExtraPath(), exist_ok=True)
+            table = protocol._getRecalibrationTable()
+            with open(table, 'w') as handle:
+                handle.write('stale')
+            def no_output(*args, **kwargs):
+                self.assertFalse(os.path.exists(table))
+            with patch.object(protocol, 'validateBamFile'), patch.object(protocol, 'ensureBamIndex'), \
+                    patch.object(protocol, 'runTool', side_effect=no_output), \
+                    patch.object(protocol, '_getPreparedKnownSites', return_value='known.vcf'):
+                with self.assertRaises(RuntimeError):
+                    protocol.baseRecalibratorStep()
+
+    def test_missing_alignment_statistics_are_not_zero(self):
+        alignment = AlignmentFile()
+        alignment.setMappedReads(None)
+        self.assertIsNone(alignment.getMappedReads())
+        self.assertFalse(alignment.hasMappedReads())
+
+
+class TestMutectReferenceCompatibility(unittest.TestCase):
+    def test_reference_identity_and_same_bam(self):
+        with tempfile.TemporaryDirectory() as work:
+            refs = [os.path.join(work, name) for name in ('one.fa', 'two.fa')]
+            bams = [os.path.join(work, name) for name in ('one.bam', 'two.bam')]
+            for path, content in zip(refs, ('>chr1\nACGT\n', '>chr1 description\nac\ngt\n')):
+                with open(path, 'w') as handle:
+                    handle.write(content)
+            for path in bams:
+                with open(path, 'w') as handle:
+                    handle.write('placeholder')
+            tumor = AlignmentFile(filename=bams[0], referenceFasta=refs[0],
+                                  referenceScientificName='Homo sapiens', referenceAssembly='GRCh38')
+            normal = AlignmentFile(filename=bams[1], referenceFasta=refs[1],
+                                   referenceScientificName='Homo sapiens', referenceAssembly='GRCh38')
+            protocol = ProtGATKMutect2(workingDir=work)
+            errors = []
+            protocol._validateMatchedPair(tumor, normal, errors)
+            self.assertEqual(errors, [])
+            with open(refs[1], 'w') as handle:
+                handle.write('>chr1\nACGA\n')
+            normal.setFileName(bams[0])
+            protocol._validateMatchedPair(tumor, normal, errors)
+            self.assertTrue(any('different BAM' in message for message in errors))
+            self.assertTrue(any('sequences' in message for message in errors))

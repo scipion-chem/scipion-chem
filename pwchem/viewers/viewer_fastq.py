@@ -38,6 +38,9 @@ from pwchem.objects import FastqFile
 from pwchem.protocols import ProtImportFastq, ProtFastpFilter
 
 
+READ_FILTERING_OUTCOMES = 'Read filtering outcomes'
+
+
 class FastqHtmlViewer(Viewer):
     """Open FASTQ HTML reports stored in a FastqFile object.
 
@@ -140,17 +143,17 @@ class ImportFastqViewer(ProtocolViewer):
         results = []
         try:
             for path in self._reports():
-                results.append(_fastqcModules(path))
+                results.append(readFastqcModules(path))
             names = list(dict.fromkeys(name for result in results for name in result))
             rows = [(name, *(result.get(name, 'Unavailable') for result in results)) for name in names]
             columns = ['Module'] + (['R1', 'R2'] if self.protocol.outputFastq.isPaired() else ['Status'])
             TableView(headerList=columns, dataList=rows, title='FastQC overview', height=max(3, len(rows)), width=700)
             return []
-        except (OSError, ValueError, UnicodeError, zipfile.BadZipFile) as error:
+        except (OSError, ValueError, zipfile.BadZipFile) as error:
             return [self.errorMessage(str(error), 'FastQC overview')]
 
 
-def _fastqcModules(path):
+def readFastqcModules(path):
     archive = Path(path).with_suffix('.zip') if path else None
     if not archive or not archive.is_file():
         return {}
@@ -206,40 +209,63 @@ class FastpViewer(ProtocolViewer):
         with open(self._output().getFastpJson()) as handle:
             return json.load(handle)
 
+    @staticmethod
+    def _pairs(reads):
+        return reads // 2 if isinstance(reads, int) and reads % 2 == 0 else None
+
+    @staticmethod
+    def _meanLength(part):
+        count, bases = part.get('total_reads'), part.get('total_bases')
+        return bases / count if count and isinstance(bases, (int, float)) else None
+
+    @staticmethod
+    def _formatValue(value, rate):
+        if not isinstance(value, (int, float)):
+            return 'Unavailable'
+        return '{:.2f}%'.format(value * 100) if rate else '{:,.2f}'.format(value)
+
+    @staticmethod
+    def _formatChange(before, after, rate):
+        if not isinstance(before, (int, float)) or not isinstance(after, (int, float)):
+            return 'Unavailable'
+        if rate:
+            return '{:+.2f} pp'.format((after - before) * 100)
+        if not before:
+            return 'Unavailable'
+        return '{:+.2f}%'.format(100 * (after - before) / before)
+
+    @staticmethod
+    def _reportedSpecs(before, after):
+        """Mean mate lengths and rates, only for stages that contain reads."""
+        mates = [(key, label) for key, label in (('read1_mean_length', 'Mean R1 read length'),
+                                                 ('read2_mean_length', 'Mean R2 read length'))
+                 if key in before or key in after]
+        before = before if before.get('total_reads') else {}
+        after = after if after.get('total_reads') else {}
+        specs = [(label, before.get(key), after.get(key), False) for key, label in mates]
+        for label, key in [('Q20 rate', 'q20_rate'), ('Q30 rate', 'q30_rate'), ('GC content', 'gc_content')]:
+            specs.append((label, before.get(key), after.get(key), True))
+        return specs
+
+    def _summarySpecs(self, before, after):
+        """Rows of (label, before, after, is a rate) from the fastp JSON summary."""
+        n1, n2 = before.get('total_reads'), after.get('total_reads')
+        specs = [('Total reads', n1, n2, False)]
+        if self._output().isPaired():
+            specs.append(('Read pairs', self._pairs(n1), self._pairs(n2), False))
+        specs.extend([('Total bases', before.get('total_bases'), after.get('total_bases'), False),
+                      ('Mean read length', self._meanLength(before), self._meanLength(after), False)])
+        specs.extend(self._reportedSpecs(before, after))
+        retention = n2 / n1 if n1 and isinstance(n2, int) else None
+        specs.append(('Read retention rate', 1.0 if n1 else None, retention, True))
+        return specs
+
     def _summary(self, paramName=None):
         try:
             data = self._json()['summary']
-            before, after = data['before_filtering'], data['after_filtering']
-            n1, n2 = before.get('total_reads'), after.get('total_reads')
-            specs = [('Total reads', n1, n2, False),
-                     ('Total bases', before.get('total_bases'), after.get('total_bases'), False)]
-            if self._output().isPaired():
-                specs.insert(1, ('Read pairs', n1 // 2 if isinstance(n1, int) and n1 % 2 == 0 else None,
-                                 n2 // 2 if isinstance(n2, int) and n2 % 2 == 0 else None, False))
-            def mean(part):
-                count, bases = part.get('total_reads'), part.get('total_bases')
-                return bases / count if count and isinstance(bases, (int, float)) else None
-            specs.append(('Mean read length', mean(before), mean(after), False))
-            for mate in ('read1_mean_length', 'read2_mean_length'):
-                if mate in before or mate in after:
-                    specs.append((('Mean R1 read length' if mate.startswith('read1') else 'Mean R2 read length'),
-                                  before.get(mate) if n1 else None, after.get(mate) if n2 else None, False))
-            for label, key in [('Q20 rate', 'q20_rate'), ('Q30 rate', 'q30_rate'), ('GC content', 'gc_content')]:
-                specs.append((label, before.get(key) if n1 else None, after.get(key) if n2 else None, True))
-            retention = n2 / n1 if n1 and isinstance(n2, int) else None
-            specs.append(('Read retention rate', 1.0 if n1 else None, retention, True))
-            rows = []
-            for label, x, y, rate in specs:
-                def fmt(value):
-                    if not isinstance(value, (int, float)):
-                        return 'Unavailable'
-                    return '{:.2f}%'.format(value * 100) if rate else '{:,.2f}'.format(value)
-                if isinstance(x, (int, float)) and isinstance(y, (int, float)):
-                    change = '{:+.2f} pp'.format((y - x) * 100) if rate else (
-                        '{:+.2f}%'.format(100 * (y - x) / x) if x else 'Unavailable')
-                else:
-                    change = 'Unavailable'
-                rows.append((label, fmt(x), fmt(y), change))
+            specs = self._summarySpecs(data['before_filtering'], data['after_filtering'])
+            rows = [(label, self._formatValue(x, rate), self._formatValue(y, rate), self._formatChange(x, y, rate))
+                    for label, x, y, rate in specs]
             TableView(headerList=['Metric', 'Before filtering', 'After filtering', 'Change'],
                       dataList=rows, title='Filtering summary', height=len(rows), width=900)
             return []
@@ -256,8 +282,8 @@ class FastpViewer(ProtocolViewer):
                       'too_long_reads': 'Too long'}
             values = [(labels.get(key, key.replace('_', ' ')), value) for key, value in outcome.items()
                       if key.endswith('_reads') and isinstance(value, (int, float))]
-            plot = EmPlotter(windowTitle='Read filtering outcomes')
-            axis = plot.createSubPlot('Read filtering outcomes', 'Reads', '')
+            plot = EmPlotter(windowTitle=READ_FILTERING_OUTCOMES)
+            axis = plot.createSubPlot(READ_FILTERING_OUTCOMES, 'Reads', '')
             bars = axis.barh([name for name, _ in values], [value for _, value in values])
             for bar, (_, value) in zip(bars, values):
                 axis.text(value, bar.get_y() + bar.get_height() / 2,
@@ -266,7 +292,7 @@ class FastpViewer(ProtocolViewer):
             axis.set_xlim(0, max([v for _, v in values] + [1]) * 1.4)
             return [plot]
         except (OSError, KeyError, TypeError, ValueError) as error:
-            return [self.errorMessage(str(error), 'Read filtering outcomes')]
+            return [self.errorMessage(str(error), READ_FILTERING_OUTCOMES)]
 
     def _open(self, path):
         if not path or not Path(path).is_file():
@@ -288,7 +314,7 @@ class FastpViewer(ProtocolViewer):
             before = self._qcPaths(self.protocol.inputFastq.get())
             after = self._qcPaths(self._output())
             paths = [item for pair in zip(before, after) for item in pair]
-            results = [_fastqcModules(path) for path in paths]
+            results = [readFastqcModules(path) for path in paths]
             modules = list(dict.fromkeys(module for result in results for module in result))
             headers = (['Quality control module', 'Before R1', 'After R1', 'Before R2', 'After R2']
                        if self._output().isPaired() else ['Quality control module', 'Before filtering', 'After filtering'])
@@ -303,5 +329,5 @@ class FastpViewer(ProtocolViewer):
                     state = result.get(module, 'Unavailable')
                     tk.Label(window, text=state, bg=colors.get(state, '#eeeeee'), padx=8, pady=4).grid(row=row, column=col, sticky='ew')
             return []
-        except (OSError, ValueError, UnicodeError, zipfile.BadZipFile) as error:
+        except (OSError, ValueError, zipfile.BadZipFile) as error:
             return [self.errorMessage(str(error), 'FastQC comparison')]
