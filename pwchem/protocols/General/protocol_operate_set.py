@@ -238,11 +238,21 @@ class ProtChemOperateSet(EMProtocol):
         group = form.addGroup('Input')
         group.addParam('inputSet', params.PointerParam, pointerClass="EMSet", label='Set to filter: ',
                        condition='not operation in [1, 2, 7]', help='Principal set to operate')
-        group.addParam('inputMultiSet', params.MultiPointerParam, pointerClass="EMSet", allowsNull=False,
+        group.addParam('inputMultiSet', params.MultiPointerParam, pointerClass="EMSet", allowsNull=True,
                       label='Input sets: ', condition='operation in [1, 2, 7]')
         group.addParam('secondSet', params.PointerParam, pointerClass="EMSet", condition="operation==3",
                       label='Set with items to remove: ',
                       help='Secondary set to operate')
+
+    # --------------------------- INFO functions ----------------------------
+    def _validate(self):
+        errors = []
+        if self.operation.get() in [UNION, INTERSECTION, BEST]:
+            if not len(self.inputMultiSet):
+                errors.append('*Input sets* cannot be EMPTY.')
+            elif any(pointer.get() is None for pointer in self.inputMultiSet):
+                errors.append('*Input sets* cannot have EMPTY items, a set is not available yet.')
+        return errors
 
     # --------------------------- INSERT steps functions --------------------
     def _insertAllSteps(self):
