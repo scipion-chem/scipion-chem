@@ -73,6 +73,23 @@ class TestGenomicResourceHelpers(unittest.TestCase):
                                                    filenamePrefix='Mus_musculus.GRCm39.')
         self.assertEqual(name, 'Mus_musculus.GRCm39.116.gtf.gz')
 
+    def testEnsemblAcceptsEnsemblGenomesNumbering(self):
+        """Non-vertebrates in main Ensembl keep the Ensembl Genomes release number."""
+        class Response:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+            def read(self):
+                return (b'<a href="Saccharomyces_cerevisiae.R64-1-1.63.abinitio.gtf.gz">a</a>'
+                        b'<a href="Saccharomyces_cerevisiae.R64-1-1.63.gtf.gz">b</a>')
+        protocol = ProtDownloadGenomes()
+        with patch.object(protocol, '_getEnsemblLocations', return_value=[(None, 'https://example.org/')]), \
+             patch('urllib.request.urlopen', return_value=Response()):
+            name, _, _ = protocol._findEnsemblFile('116', 'saccharomyces_cerevisiae', 'gtf', '.gtf.gz',
+                                                   filenamePrefix='Saccharomyces_cerevisiae.R64-1-1.')
+        self.assertEqual(name, 'Saccharomyces_cerevisiae.R64-1-1.63.gtf.gz')
+
     def testEmptyAnnotationIsNotValid(self):
         with tempfile.NamedTemporaryFile(mode='w+') as handle:
             handle.write('#!genome-build GRCm39\n')

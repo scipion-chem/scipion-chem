@@ -941,6 +941,19 @@ class ProtDownloadGenomes(GenomicResourceMixin, EMProtocol):
         )
         return locations
 
+    @staticmethod
+    def _standardGtfCandidates(candidates, filenamePrefix, release, division):
+        """Keep the standard annotation, excluding ab initio and other alternate sets."""
+        candidates = [filename for filename in candidates
+                      if re.fullmatch(r'\d+\.gtf\.gz', filename[len(filenamePrefix):])]
+        if division is not None:
+            return candidates
+        # Main Ensembl names most species after the requested release, but
+        # non-vertebrates (e.g. yeast, worm) keep the Ensembl Genomes number.
+        exact = [filename for filename in candidates
+                 if filename == '{}{}.gtf.gz'.format(filenamePrefix, release)]
+        return exact or candidates
+
     def _findEnsemblFile(
             self,
             release,
@@ -976,12 +989,7 @@ class ProtDownloadGenomes(GenomicResourceMixin, EMProtocol):
             )
 
             if folder == 'gtf' and filenamePrefix:
-                # Exclude ab initio and other alternate annotation sets.
-                candidates = [filename for filename in candidates
-                              if re.fullmatch(r'\d+\.gtf\.gz', filename[len(filenamePrefix):])]
-                if division is None:
-                    candidates = [filename for filename in candidates
-                                  if filename == '{}{}.gtf.gz'.format(filenamePrefix, release)]
+                candidates = self._standardGtfCandidates(candidates, filenamePrefix, release, division)
 
             if not candidates:
                 errors.append("{}: no file ending with '{}'".format(url, suffix))
