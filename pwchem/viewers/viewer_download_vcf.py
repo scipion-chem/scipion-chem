@@ -17,6 +17,9 @@ from .viewer_genomes import namingStyle
 from .viewer_variants import plotCounts, showSearchableTable
 
 
+# Report written by Download VCF next to a repaired VCF.
+EXCLUDED_REPORT_SUFFIX = '.excluded.tsv'
+
 class DownloadVCFViewer(ProtocolViewer):
     """Known-variant resources: what the VCF contains and whether it can be used
     downstream (GATK BQSR known sites, Mutect2 germline resource, reference
@@ -38,7 +41,7 @@ class DownloadVCFViewer(ProtocolViewer):
                       help='VCF of the output set ({} VCFs) used by the views below.'.format(len(labels)))
         form.addParam('summary', LabelParam, label='Show VCF summary and downstream suitability')
         form.addParam('distribution', LabelParam, label='Show records by sequence')
-        if any(os.path.isfile(obj.getFileName() + '.excluded.tsv') for obj in self._vcfs()):
+        if any(os.path.isfile(obj.getFileName() + EXCLUDED_REPORT_SUFFIX) for obj in self._vcfs()):
             form.addParam('exclusions', LabelParam, label='Open excluded records report')
 
     def _getVisualizeDict(self):
@@ -166,7 +169,7 @@ class DownloadVCFViewer(ProtocolViewer):
 
     @staticmethod
     def _excludedRows(path):
-        excluded = path + '.excluded.tsv'
+        excluded = path + EXCLUDED_REPORT_SUFFIX
         if not os.path.isfile(excluded):
             return []
         with open(excluded) as handle:
@@ -204,7 +207,7 @@ class DownloadVCFViewer(ProtocolViewer):
             path = obj.getFileName()
             header = self._readHeader(path)
             records, names = self._readSequences(path)
-        except (OSError, RuntimeError, UnicodeError, ValueError) as error:
+        except (OSError, RuntimeError, ValueError) as error:
             return [self.errorMessage(str(error), 'VCF summary')]
         names = names or list(header['contigs'])
         rows = self._summaryRows(obj, path, header, records, names)
@@ -237,7 +240,7 @@ class DownloadVCFViewer(ProtocolViewer):
 
     def _exclusions(self, paramName=None):
         try:
-            path = self._selected().getFileName() + '.excluded.tsv'
+            path = self._selected().getFileName() + EXCLUDED_REPORT_SUFFIX
             if not os.path.isfile(path):
                 raise RuntimeError('No exclusion report is available for this VCF.')
             return [TextView(path)]

@@ -755,7 +755,7 @@ class ProtGATKMutect2(GATKPreparationMixin, EMProtocol):
 
     def _resourceSummary(self):
         summary = []
-        for enabled, pointer, index, stem, _option in self._resourceInputs():
+        for enabled, pointer, index, stem in (resource[:4] for resource in self._resourceInputs()):
             if not enabled.get():
                 summary.append('{} resource: not requested'.format(stem))
                 continue

@@ -112,10 +112,8 @@ def checkFastqHead(fn1, fn2=None, records=FASTQ_HEAD_RECORDS):
     """
     if fn2 is None:
         return sum(1 for _ in islice(iterFastqRecords(fn1), records))
-    count = 0
-    for count, _ in iterFastqPairs(fn1, fn2, records):
-        pass
-    return count
+    # Each pair is checked while it is consumed; the count is the last record number.
+    return sum(1 for _ in iterFastqPairs(fn1, fn2, records))
 
 
 def countFastqRecords(fn, records=FASTQ_HEAD_RECORDS):

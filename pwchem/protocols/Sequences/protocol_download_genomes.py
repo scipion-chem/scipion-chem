@@ -1395,6 +1395,14 @@ class ProtDownloadGenomes(GenomicResourceMixin, EMProtocol):
             raise RuntimeError('Duplicate FASTA identifier: {}'.format(name))
         return name
 
+    @staticmethod
+    def _storeFastaRecord(lengths, name, length):
+        if name is None:
+            return
+        if not length:
+            raise RuntimeError('Empty FASTA sequence: {}'.format(name))
+        lengths[name] = length
+
     @classmethod
     def _validateFasta(cls, fastaFile):
         """Return sequence lengths and the SHA-256 digest of a FASTA file."""
@@ -1405,10 +1413,7 @@ class ProtDownloadGenomes(GenomicResourceMixin, EMProtocol):
             for line in handle:
                 fastaDigest.update(line)
                 if line.startswith(b'>'):
-                    if name is not None and not length:
-                        raise RuntimeError('Empty FASTA sequence: {}'.format(name))
-                    if name is not None:
-                        lengths[name] = length
+                    cls._storeFastaRecord(lengths, name, length)
                     name, length = cls._fastaRecordName(line, lengths), 0
                 elif line.strip():
                     sequence = b''.join(line.split()).upper()
@@ -1635,47 +1640,14 @@ class ProtDownloadGenomes(GenomicResourceMixin, EMProtocol):
         referenceGenomes.setObjLabel('Reference genomes')
 
         for genomeInfo in genomesInfo:
-            fastaFile = genomeInfo.get('fastaFile')
-            if (
-                genomeInfo.get('skipReason')
-                or not fastaFile
-                or not self.isNonemptyFile(fastaFile)
-            ):
+            if genomeInfo.get('skipReason') or not genomeInfo.get('fastaFile'):
                 continue
+            fastaFile = self._findDownloadedFile(genomeInfo['fastaFile'])
+            if fastaFile is None or not self.isNonemptyFile(fastaFile):
+                continue
+            gtfFile = self._findDownloadedFile(genomeInfo['gtfFile']) if genomeInfo.get('gtfFile') else None
 
-            genome = Genome()
-
-            genome.setScientificName(genomeInfo['scientificName'])
-
-            if genomeInfo['source'] == 'Ensembl':
-                genome.setEnsemblSpecies(genomeInfo['ensemblName'])
-
-            genome.setAssembly(genomeInfo['assembly'])
-
-            genome.setSource(genomeInfo['source'])
-
-            genome.setRelease(genomeInfo['release'])
-
-            for key, setter in (('ensemblDivision', 'setCollection'), ('accession', 'setAssemblyAccession'),
-                                ('annotationRelease', 'setAnnotationRelease'), ('taxonomyId', 'setTaxonomyId'),
-                                ('fastaUrl', 'setFastaUrl'), ('gtfUrl', 'setGtfUrl'),
-                                ('fastaChecksum', 'setFastaChecksum'), ('gtfChecksum', 'setGtfChecksum'),
-                                ('downloadDate', 'setDownloadDate'), ('sequenceCount', 'setSequenceCount'),
-                                ('genomeLength', 'setGenomeLength'), ('annotationStatus', 'setAnnotationStatus'),
-                                ('validationStatus', 'setValidationStatus')):
-                if genomeInfo.get(key) is not None:
-                    getattr(genome, setter)(genomeInfo[key])
-
-            genome.setFastaFile(genomeInfo['fastaFile'])
-            self._createFastaIndex(genomeInfo)
-
-            if self.isNonemptyFile(genomeInfo.get('gtfFile')):
-                genome.setGtfFile(genomeInfo['gtfFile'])
-
-            genome.setObjLabel(
-                '{} ({})'.format(genomeInfo['scientificName'], genomeInfo['assembly'])
-            )
-
+            genome = self._createGenome(genomeInfo, fastaFile, gtfFile)
             referenceGenomes.append(genome)
 
         if referenceGenomes.getSize() == 0:
@@ -1683,11 +1655,60 @@ class ProtDownloadGenomes(GenomicResourceMixin, EMProtocol):
 
         self._defineOutputs(referenceGenomes=referenceGenomes)
 
-    def _createFastaIndex(self, genomeInfo):
+    def _createGenome(self, genomeInfo, fastaFile, gtfFile):
+        genome = Genome()
+
+        genome.setScientificName(genomeInfo['scientificName'])
+
+        if genomeInfo['source'] == 'Ensembl':
+            genome.setEnsemblSpecies(genomeInfo['ensemblName'])
+
+        genome.setAssembly(genomeInfo['assembly'])
+
+        genome.setSource(genomeInfo['source'])
+
+        genome.setRelease(genomeInfo['release'])
+
+        for key, setter in (('ensemblDivision', 'setCollection'), ('accession', 'setAssemblyAccession'),
+                            ('annotationRelease', 'setAnnotationRelease'), ('taxonomyId', 'setTaxonomyId'),
+                            ('fastaUrl', 'setFastaUrl'), ('gtfUrl', 'setGtfUrl'),
+                            ('fastaChecksum', 'setFastaChecksum'), ('gtfChecksum', 'setGtfChecksum'),
+                            ('downloadDate', 'setDownloadDate'), ('sequenceCount', 'setSequenceCount'),
+                            ('genomeLength', 'setGenomeLength'), ('annotationStatus', 'setAnnotationStatus'),
+                            ('validationStatus', 'setValidationStatus')):
+            if genomeInfo.get(key) is not None:
+                getattr(genome, setter)(genomeInfo[key])
+
+        genome.setFastaFile(fastaFile)
+        self._createFastaIndex(fastaFile, genomeInfo)
+
+        if self.isNonemptyFile(gtfFile):
+            genome.setGtfFile(gtfFile)
+
+        genome.setObjLabel(
+            '{} ({})'.format(genomeInfo['scientificName'], genomeInfo['assembly'])
+        )
+        return genome
+
+    def _findDownloadedFile(self, path):
+        """Return the file of the protocol directory that path refers to.
+
+        Paths recorded in genomes.json are only used to identify files found in
+        the protocol directory, never directly in commands. Returns None when
+        the file is missing or outside the protocol directory.
+        """
+        target = os.path.realpath(path)
+        for root, _, files in os.walk(self._getExtraPath()):
+            for name in files:
+                candidate = os.path.join(root, name)
+                if os.path.realpath(candidate) == target:
+                    return os.path.abspath(candidate)
+        return None
+
+    def _createFastaIndex(self, fastaFile, genomeInfo):
         """Index the FASTA with samtools faidx, as Import genomes does, so that
         downstream protocols and viewers can reuse it. The index must agree with
         the sequence count and length measured during validation."""
-        fastaFile = genomeInfo['fastaFile']
         fastaIndex = fastaFile + '.fai'
         if not GATKPreparationMixin.isCurrentIndex(fastaIndex, fastaFile):
             if os.path.lexists(fastaIndex):

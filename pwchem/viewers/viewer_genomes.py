@@ -94,6 +94,8 @@ def summarizeGtf(path, fastaContigs):
             'unannotated': sorted(set(fastaContigs) - contigs)}
 
 
+PARTIAL_SUFFIX = '.part'
+
 class GenomesViewer(ProtocolViewer):
     """Reference genome quality control: metadata and provenance, sequence names
     and lengths (naming convention must match VCF and VEP resources) and the
@@ -161,10 +163,10 @@ class GenomesViewer(ProtocolViewer):
             index = self._cachePath(fasta, 'genome.fai')
             if not os.path.isfile(index):
                 command = '{} && samtools faidx {} --fai-idx {}'.format(
-                    Plugin.getEnvActivationCommand(RNASEQ_DIC), shlex.quote(fasta), shlex.quote(index + '.part'))
+                    Plugin.getEnvActivationCommand(RNASEQ_DIC), shlex.quote(fasta), shlex.quote(index + PARTIAL_SUFFIX))
                 subprocess.check_call(command, shell=True, executable='/bin/bash', env=Plugin.getEnviron(),
                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-                os.replace(index + '.part', index)
+                os.replace(index + PARTIAL_SUFFIX, index)
         return GATKPreparationMixin.readFastaIndex(index)
 
     def _runInBackground(self, title, work, done):
@@ -273,9 +275,9 @@ class GenomesViewer(ProtocolViewer):
                 with open(cache) as handle:
                     return json.load(handle)
             summary = summarizeGtf(gtf, self._contigs(fasta))
-            with open(cache + '.part', 'w') as handle:
+            with open(cache + PARTIAL_SUFFIX, 'w') as handle:
                 json.dump(summary, handle)
-            os.replace(cache + '.part', cache)
+            os.replace(cache + PARTIAL_SUFFIX, cache)
             return summary
 
         def show(summary):

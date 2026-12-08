@@ -225,7 +225,7 @@ def showSearchableTable(parent, title, columns, rows):
     frame.columnconfigure(0, weight=1)
     state = {'rows': [list(map(str, row)) for row in rows]}
 
-    def refresh(*_):
+    def refresh(*args):
         tree.delete(*tree.get_children())
         term = query.get().lower()
         matches = [row for row in state['rows'] if not term or any(term in value.lower() for value in row)]

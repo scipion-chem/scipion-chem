@@ -27,6 +27,7 @@ import json
 import os
 import re
 import shlex
+import tempfile
 
 
 COMMON_SPECIES = {
@@ -196,14 +197,16 @@ class GenomicResourceMixin:
         from pwchem import Plugin
         from pwchem.constants import RNASEQ_DIC
         taxon = str(taxon).strip()
-        # A value starting with '-' would be read by datasets as an option.
-        if not taxon or taxon.startswith('-') or '\x00' in taxon:
+        if not taxon or '\n' in taxon or '\x00' in taxon:
             raise RuntimeError('Invalid NCBI taxon: {!r}'.format(taxon))
-        output = self._getTmpPath('taxonomy_{}.jsonl'.format(self.safeName(taxon)))
-        if os.path.exists(output):
-            os.remove(output)
-        args = 'summary taxonomy taxon {} {} --as-json-lines > {}'.format(
-            shlex.quote(taxon), '--parents' if includeParents else '', shlex.quote(output))
+        # The taxon is passed through --inputfile, never as a command argument.
+        handle, queryFile = tempfile.mkstemp(prefix='taxonomy_', suffix='.txt', dir=self._getTmpPath())
+        with os.fdopen(handle, 'w') as query:
+            query.write(taxon + '\n')
+        handle, output = tempfile.mkstemp(prefix='taxonomy_', suffix='.jsonl', dir=self._getTmpPath())
+        os.close(handle)
+        args = 'summary taxonomy taxon --inputfile {} {} --as-json-lines > {}'.format(
+            shlex.quote(queryFile), '--parents' if includeParents else '', shlex.quote(output))
         try:
             Plugin.runCondaCommand(self, args, RNASEQ_DIC, 'datasets')
             records = self.readJsonLines(output)
@@ -218,8 +221,9 @@ class GenomicResourceMixin:
                 raise RuntimeError('No taxonomy identifier returned for {}.'.format(taxon))
             return identifiers
         finally:
-            if os.path.exists(output):
-                os.remove(output)
+            for path in (queryFile, output):
+                if os.path.exists(path):
+                    os.remove(path)
 
     def validateNcbiOrganism(self, requested, organism):
         """Require the requested taxon to be the assembly taxon or its ancestor."""

@@ -683,8 +683,22 @@ class ProtRNASeqAlignment(EMProtocol):
                 'external': True}
 
     def _getIndexPath(self):
-        """Index used by the alignment, as recorded by buildIndexStep."""
-        return os.path.abspath(self._readJson(self._getIndexInfoFile())['indexPath'])
+        """Index used by the alignment, derived from the protocol parameters.
+
+        STAR uses the index directory and HISAT2 the index prefix. The path is
+        not read back from index_info.json, which only documents the index.
+        """
+        if self.useExistingIndex.get():
+            path = self._getExistingIndexPath()
+            if self.aligner.get() == self.ALIGN_STAR:
+                return path
+            prefix = self._findHisat2Prefix(path)
+            if prefix is None:
+                raise RuntimeError('No single complete HISAT2 index found at: {}'.format(path))
+            return prefix
+        if self.aligner.get() == self.ALIGN_STAR:
+            return os.path.abspath(self._getExtraPath('star_index'))
+        return os.path.abspath(os.path.join(self._getExtraPath('hisat2_index'), 'genome'))
 
     def _getStarSAindexNbases(self, fastaFile):
         """STAR manual: min(14, log2(GenomeLength) / 2 - 1), needed for small genomes."""
