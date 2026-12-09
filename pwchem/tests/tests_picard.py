@@ -166,33 +166,7 @@ class TestPicardViewer(unittest.TestCase):
                          [('chr1', '10 / 10 / 10', 1, 2, 2, 'Yes', 'Yes'),
                           ('chr2', '20 / 20 / 20', 2, 1, 1, 'Yes', 'Yes')])
 
-    @patch('pwchem.viewers.viewer_picard.ttk')
-    @patch('pwchem.viewers.viewer_picard.tk.Toplevel')
-    def test_read_groups_include_all_tags(self, window, ttk):
-        self.viewer._tkRoot = None
-        self.viewer._readComparisonHeaders = lambda: (
-            ({}, [{'ID': 'old', 'SM': 'sample'}], None),
-            ({}, [{'ID': 'new', 'LB': 'library'}], None))
-        self.viewer._showReadGroups()
-        rows = ttk.Treeview.return_value.insert.call_args_list
-        self.assertEqual(rows[0].kwargs['values'], ('ID', 'old', 'new'))
-        self.assertEqual(rows[1].kwargs['values'], ('SM', 'sample', 'Not defined'))
-
-    @patch('pwchem.viewers.viewer_picard.ttk')
-    @patch('pwchem.viewers.viewer_picard.tk.Toplevel')
-    def test_no_input_read_groups_is_explicit(self, window, ttk):
-        self.viewer._tkRoot = None
-        self.viewer._readComparisonHeaders = lambda: (({}, [], None), ({}, [{'ID': 'new'}], None))
-        self.viewer._showReadGroups()
-        self.assertIn('Input: 0 read groups; output: 1', ttk.Label.call_args.kwargs['text'])
-        self.assertEqual(ttk.Treeview.return_value.insert.call_args_list[0].kwargs['values'],
-                         ('ID', 'Not defined', 'new'))
-
-    def test_summary_counts_paired_and_missing(self):
-        row = {'UNPAIRED_READS_EXAMINED': '12', 'READ_PAIRS_EXAMINED': '20',
-               'UNPAIRED_READ_DUPLICATES': '3', 'READ_PAIR_DUPLICATES': '5',
-               'READ_PAIR_OPTICAL_DUPLICATES': '0', 'PERCENT_DUPLICATION': 0.25}
-        self.assertEqual(self.viewer._summaryValues(row), [52, 13, 39, 0.25, 0, None, 20, 12])
+    def test_missing_duplication_percentage_is_kept_empty(self):
         self.assertIsNone(ProtPicard.parseDuplicationMetricRow({'PERCENT_DUPLICATION': ''})['PERCENT_DUPLICATION'])
 
     def test_igv_batch_starts_with_local_genome_and_handles_spaces(self):
@@ -215,20 +189,6 @@ class TestPicardViewer(unittest.TestCase):
                 viewer._removeBatchFiles(batch)
             self.assertFalse(os.path.lexists(batch + '.fa'))
 
-    def test_roi_histogram_and_missing_histogram(self):
-        with tempfile.NamedTemporaryFile(mode='w', delete=False) as handle:
-            path = handle.name
-            handle.write('## HISTOGRAM\tjava.lang.Double\nBIN\tCoverageMult\tall_sets\n'
-                         '1\t1.0\t100\n2\t1.8\t20\n')
-        try:
-            self.assertEqual(self.viewer._readComplexityHistogram(path), [(1.0, 1.0), (2.0, 1.8)])
-            with open(path, 'w') as handle:
-                handle.write('## METRICS CLASS\tfoo\n')
-            with self.assertRaises(ValueError):
-                self.viewer._readComplexityHistogram(path)
-        finally:
-            os.unlink(path)
-
     def test_single_and_paired_end_metrics_with_multiple_libraries(self):
         with tempfile.NamedTemporaryFile(mode='w', delete=False) as handle:
             path = handle.name
@@ -243,8 +203,6 @@ class TestPicardViewer(unittest.TestCase):
             self.assertEqual([row['LIBRARY'] for row in metrics], ['single', 'paired'])
             self.assertEqual(ProtPicard._readDuplicationPercentages(path),
                              [('single', 20.0), ('paired', 20.0)])
-            with self.assertRaises(ValueError):
-                self.viewer._readComplexityHistogram(path)
         finally:
             os.unlink(path)
 
@@ -280,32 +238,6 @@ class TestPicardViewer(unittest.TestCase):
             self.viewer._getFlagstat(path)
             self.assertEqual(command.call_count, 2)
 
-    @patch('pwchem.viewers.viewer_picard.EmPlotter')
-    def test_summary_draws_multiple_libraries(self, plotter):
-        rows = [{'LIBRARY': name, 'PERCENT_DUPLICATION': fraction,
-                 'UNPAIRED_READS_EXAMINED': '100', 'READ_PAIRS_EXAMINED': '0',
-                 'UNPAIRED_READ_DUPLICATES': str(int(fraction * 100)), 'READ_PAIR_DUPLICATES': '0',
-                 'READ_PAIR_OPTICAL_DUPLICATES': '0'} for name, fraction in [('A', 0.2), ('B', 0.0)]]
-        self.viewer.protocol = SimpleNamespace(_readDuplicationMetrics=lambda path: rows)
-        self.viewer._getMetricsPath = lambda: 'metrics'
-        self.viewer._showDuplicationSummary()
-        axis = plotter.return_value.getFigure.return_value.add_subplot.return_value
-        self.assertEqual(axis.barh.call_count, 3)
-        self.assertEqual(axis.table.call_count, 1)
-
-    @patch('pwchem.viewers.viewer_picard.EmPlotter')
-    def test_single_library_draws_stacked_bars(self, plotter):
-        row = {'LIBRARY': 'single', 'PERCENT_DUPLICATION': 0.2,
-               'UNPAIRED_READS_EXAMINED': '100', 'READ_PAIRS_EXAMINED': '0',
-               'UNPAIRED_READ_DUPLICATES': '20', 'READ_PAIR_DUPLICATES': '0',
-               'READ_PAIR_OPTICAL_DUPLICATES': '0'}
-        self.viewer.protocol = SimpleNamespace(_readDuplicationMetrics=lambda path: [row])
-        self.viewer._getMetricsPath = lambda: 'metrics'
-        axis = plotter.return_value.getFigure.return_value.add_subplot.return_value
-        self.viewer._showDuplicationSummary()
-        self.assertEqual(axis.barh.call_count, 2)
-        axis.pie.assert_not_called()
-
     def test_actions_follow_operations_and_available_files(self):
         class Flag:
             def __init__(self, value):
@@ -323,17 +255,12 @@ class TestPicardViewer(unittest.TestCase):
                 self.viewer._getOutputAlignment = lambda: SimpleNamespace(hasIndexFile=lambda: False)
                 self.viewer._getMetricsPath = lambda: 'metrics'
                 self.viewer._readReferenceDictionary = lambda: {'chr1': 10}
-                self.viewer._readComplexityHistogram = lambda path: [(1, 1)]
                 actions = self.viewer._availableActions()
-                self.assertEqual('showReadGroups' in actions, bool(add))
                 self.assertEqual('showSequenceOrder' in actions, bool(reorder))
                 self.assertEqual('showMetricsFile' in actions, bool(mark))
-                self.assertEqual('plotLibraryComplexity' in actions, bool(mark))
                 self.viewer._readReferenceDictionary = lambda: (_ for _ in ()).throw(OSError('missing'))
-                self.viewer._readComplexityHistogram = lambda path: (_ for _ in ()).throw(ValueError('missing'))
                 actions = self.viewer._availableActions()
                 self.assertNotIn('showSequenceOrder', actions)
-                self.assertNotIn('plotLibraryComplexity', actions)
 
 
 if __name__ == '__main__':

@@ -28,7 +28,7 @@ import csv
 import math
 import os
 
-from pyworkflow.protocol.params import BooleanParam, PointerParam, StringParam
+from pyworkflow.protocol.params import BooleanParam, PointerParam
 from pwem.protocols import EMProtocol
 
 from pwchem.utils.utilsRNA import GATKPreparationMixin
@@ -170,7 +170,7 @@ class ProtPicard(GATKPreparationMixin, EMProtocol):
     - At least one Picard operation has been selected.
     - A non-empty reference FASTA is available when ``ReorderSam`` is enabled.
     - At least one thread is available for final BAM indexing.
-    - An explicitly supplied sample name can be written into SAM read groups.
+    - The input sample name can be written into SAM read groups.
 
     During preparation, samtools quickcheck checks the input BAM header and
     end-of-file marker, and the extracted SAM header is inspected for sequence
@@ -287,10 +287,6 @@ class ProtPicard(GATKPreparationMixin, EMProtocol):
                 'are replaced by one group, potentially losing library information.'
             )
         )
-
-        form.addParam('sampleName', StringParam, default='', allowsNull=True,
-                      expertLevel=1, condition='addReadGroups', label='Override sample name:',
-                      help='Optional SM value. Otherwise use the input sample name or sample.')
 
         form.addParam(
             'markDuplicates',
@@ -486,8 +482,7 @@ class ProtPicard(GATKPreparationMixin, EMProtocol):
         return self._getExtraPath('picard_commands.txt')
 
     def _getInputSampleName(self, alignment):
-        override = getattr(self, 'sampleName', None)
-        return ((override.get() if override is not None else '') or alignment.getSampleName() or '').strip() or 'sample'
+        return (alignment.getSampleName() or '').strip() or 'sample'
 
     # -------------------------------------------------------
     # Validation and reporting

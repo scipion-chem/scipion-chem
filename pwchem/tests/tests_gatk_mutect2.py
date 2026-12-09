@@ -312,6 +312,21 @@ class TestGATKPreparation(unittest.TestCase):
                     patch.object(protocol, '_getSelectedVCF', return_value=vcf):
                 self.assertEqual(len(protocol._validateKnownSites()), 2)
 
+    def test_known_sites_assembly_ignores_patch_level_and_accessions(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = os.path.join(work, 'known.vcf')
+            with open(path, 'w') as handle:
+                handle.write('##fileformat=VCFv4.2\n')
+            protocol = ProtGATK(workingDir=work)
+            for species, alignmentAssembly, vcfAssembly in [('Homo sapiens', 'GRCh38', 'GRCh38.p14'),
+                                                            ('Mus musculus', 'GRCm39', 'GCA_000001635.9')]:
+                protocol.inputAlignment.set(AlignmentFile(referenceScientificName=species,
+                                                          referenceAssembly=alignmentAssembly))
+                vcf = VCFFile(filename=path, scientificName=species, assembly=vcfAssembly)
+                with patch.object(protocol, '_getKnownSitesFile', return_value=path), \
+                        patch.object(protocol, '_getSelectedVCF', return_value=vcf):
+                    self.assertEqual(protocol._validateKnownSites(), [])
+
     def test_recalibration_model_from_previous_attempt_is_removed(self):
         with tempfile.TemporaryDirectory() as work:
             protocol = ProtGATK(workingDir=work)

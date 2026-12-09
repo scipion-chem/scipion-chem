@@ -26,6 +26,7 @@
 # **************************************************************************
 
 import os
+import re
 
 from pyworkflow.protocol.params import (
     BooleanParam,
@@ -685,11 +686,25 @@ class ProtGATK(GATKPreparationMixin, EMProtocol):
         for label, first, second in (
                 ('species', alignment.getReferenceScientificName(), vcf.getScientificName()),
                 ('assembly', alignment.getReferenceAssembly(), vcf.getAssembly())):
-            if first and second:
-                a, b = [str(value).strip().lower().replace('_', ' ') for value in (first, second)]
-                if a != b:
-                    errors.append('Known-sites {} does not match the alignment.'.format(label))
+            a, b = self._comparableName(first), self._comparableName(second)
+            if label == 'assembly':
+                a, b = self._assemblyName(a), self._assemblyName(b)
+            if a and b and a != b:
+                errors.append('Known-sites {} does not match the alignment.'.format(label))
         return errors
+
+    @staticmethod
+    def _comparableName(value):
+        return str(value).strip().lower().replace('_', ' ') if value else ''
+
+    @staticmethod
+    def _assemblyName(value):
+        """Assembly name without patch level (GRCh38.p14 -> GRCh38). Accessions
+        (GCA/GCF) cannot be compared with names here; sequence names and lengths
+        are checked against the reference when the inputs are prepared."""
+        if re.fullmatch(r'gc[af] \d+(\.\d+)?', value):
+            return ''
+        return re.sub(r'\.p\d+$', '', value)
 
     def _validate(self):
         errors = []
