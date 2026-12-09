@@ -29,7 +29,8 @@ from pyworkflow.protocol import params
 from pwem.objects.data import AtomStruct
 from pwem.protocols import EMProtocol
 
-from pwchem.utils import cleanPDB, getBaseName, removeStartWithLines
+from pwchem.utils import cleanPDB, getBaseName, removeStartWithLines, renameChains, getChainSegments, \
+  defaultChainName, PDB_CHAIN_FORMATS, CIF_CHAIN_FORMATS
 from pwchem import Plugin as pwchemPlugin
 from pwchem.constants import OPENBABEL_DIC
 
@@ -60,7 +61,12 @@ preserving user-defined biological components.
 
 Workflow
 --------
-The receptor preparation pipeline consists of two main stages:
+The receptor preparation pipeline consists of three main stages:
+
+0. Optional chain renaming
+   - Rename selected chains (e.g. a B/C complex to A/B)
+   - Disambiguate chains sharing the same ID (e.g. two chains A -> A, B)
+   - With no chain listed, all chains are renamed sequentially (A, B, C...)
 
 1. Optional structure repair (PDBFixer stage)
    - Addition of missing atoms (heavy atoms, hydrogens, or all atoms)
@@ -174,6 +180,8 @@ Notes
                       label='Atomic Structure: ', allowsNull=False,
                       help='It must be in pdb,mol2,pdbq,pdbqs,pdbqt format, you may use Schrodinger convert to change it')
 
+        self.defineRenameParams(form)
+
         pGroup = form.addGroup('PDBFixer')
         pGroup.addParam("usePDBFixer", params.BooleanParam, label='Use PDBFixer: ', default=False, important=True,
                         help='Whether to use PDBFixer to replace nonstandard residues or add missing atoms.')
@@ -194,18 +202,51 @@ Notes
 
         self.defineCleanParams(form, a=True, r=True)
 
+    def defineRenameParams(self, form):
+        rGroup = form.addGroup('Rename chains')
+        rGroup.addParam('renameChains', params.BooleanParam, default=False, important=True,
+                        label='Rename chains: ',
+                        help='Rename the chains of the structure before any other step. Useful for complexes with '
+                             'unusual chain IDs (e.g. B and C) or with several chains sharing the same ID '
+                             '(e.g. two chains A).\nIf the rename list is empty, all chains are renamed '
+                             'sequentially (first chain A, second B...).\nChain selection and the rest of '
+                             'the steps use the new chain names.')
+        rGroup.addParam('chainToRename', params.StringParam, default='', condition='renameChains',
+                        label='Chain to rename: ',
+                        help='Select a chain of the structure, listed in file order. Chains sharing an ID '
+                             'are listed separately. Heteroatoms (ligands, waters) with that chain ID '
+                             'are renamed together with it.')
+        rGroup.addParam('newChainName', params.StringParam, default='', condition='renameChains',
+                        label='New chain name: ',
+                        help='New ID for the selected chain. By default the first chain is named A, '
+                             'the second B and so on. PDB files only accept one-character IDs.')
+        rGroup.addParam('addRename', params.LabelParam, condition='renameChains',
+                        label='Add chain renaming: ',
+                        help='Add the chain and its new name to the list')
+        rGroup.addParam('renameList', params.TextParam, default='', condition='renameChains',
+                        label='Chains to rename: ',
+                        help='List of chains to rename and their new names. Chains not listed keep their '
+                             'name. If empty, all chains are renamed sequentially (A, B, C...).')
+        return rGroup
+
     def _insertAllSteps(self):
+        if self.renameChains.get():
+          self._insertFunctionStep(self.renameStep)
         if self.usePDBFixer.get():
           self._insertFunctionStep(self.pdbFixerStep)
         self._insertFunctionStep(self.preparationStep)
         self._insertFunctionStep(self.createOutputStep)
+
+    def renameStep(self):
+        inFile = os.path.abspath(self.inputAtomStruct.get().getFileName())
+        renameChains(inFile, self.getRenamedFile(), self.getRenameDic())
 
     def pdbFixerStep(self):
         addResStr = ' --add-residues' if self.addRes else ''
         repNStdStr = ' --replace-nonstandard' if self.repNonStd else ''
         addAtomsStr = self.getEnumText("addAtoms").lower()
 
-        inFile = os.path.abspath(self.inputAtomStruct.get().getFileName())
+        inFile = self.getInitialFile()
         outFile = self.getPdbfixerFile()
         args = f'{inFile} --add-atoms={addAtomsStr}{addResStr}{repNStdStr} --output {outFile}'
         pwchemPlugin.runOPENBABEL(self, 'pdbfixer', args=args, cwd=self._getExtraPath())
@@ -227,7 +268,7 @@ Notes
         if self.usePDBFixer.get():
             inFile = self.getPdbfixerFile()
         else:
-            inFile = os.path.abspath(self.inputAtomStruct.get().getFileName())
+            inFile = self.getInitialFile()
         cleanFile = self.getCleanedFile()
         cleanPDB(inFile, cleanFile, self.waters.get(), self.HETATM.get(), chainModelIds, het2keep, singleModel=0,
                  remAltloc=self.remAltloc.get(), renumber=self.renumber.get())
@@ -240,6 +281,56 @@ Notes
             target = AtomStruct(filename=os.path.relpath(fnOut))
             self._defineOutputs(outputStructure=target)
             self._defineSourceRelation(self.inputAtomStruct, target)
+
+    def _validate(self):
+        errors = []
+        if self.renameChains.get():
+            inFile = self.inputAtomStruct.get().getFileName()
+            ext = os.path.splitext(inFile)[1].lower()
+            if ext not in PDB_CHAIN_FORMATS + CIF_CHAIN_FORMATS:
+                errors.append(f'Chain renaming is only available for {PDB_CHAIN_FORMATS + CIF_CHAIN_FORMATS} '
+                              f'structures, not for {ext}')
+                return errors
+            try:
+                renameDic = self.getRenameDic()
+            except (ValueError, KeyError, TypeError):
+                return errors + ['Could not parse the list of chains to rename']
+
+            segIds = [seg['segment'] for seg in getChainSegments(inFile)]
+            for segIdx, newName in renameDic.items():
+                if segIdx not in segIds:
+                    errors.append(f'Chain {segIdx} to rename not found in the structure')
+                if not newName or ' ' in newName:
+                    errors.append(f'Invalid new name "{newName}" for chain {segIdx}')
+                elif ext in PDB_CHAIN_FORMATS and len(newName) > 1:
+                    errors.append(f'New name "{newName}" for chain {segIdx} is too long: PDB files only accept '
+                                  f'one-character chain IDs')
+        return errors
+
+    def getRenameDic(self):
+        renameDic = {}
+        for line in (self.renameList.get() or '').split('\n'):
+            if line.strip():
+                lineDic = json.loads(line)
+                renameDic[int(lineDic['segment'])] = lineDic['newChain'].strip()
+        return renameDic
+
+    def createElementLine(self):
+        if not self.chainToRename.get():
+            return ''
+        segDic = json.loads(self.chainToRename.get())
+        newName = (self.newChainName.get() or '').strip() or defaultChainName(segDic['segment'])
+        return f'{{"segment": {segDic["segment"]}, "chain": "{segDic["chain"]}", "newChain": "{newName}"}}\n'
+
+    def getRenamedFile(self):
+        inFile = self.inputAtomStruct.get().getFileName()
+        ext = os.path.splitext(inFile)[1]
+        return os.path.abspath(os.path.join(self._getExtraPath(), f'{getBaseName(inFile)}_renamed{ext}'))
+
+    def getInitialFile(self):
+        if self.renameChains.get():
+            return self.getRenamedFile()
+        return os.path.abspath(self.inputAtomStruct.get().getFileName())
 
     def getPdbfixerFile(self):
         inFile = self.inputAtomStruct.get().getFileName()

@@ -46,7 +46,7 @@ from pwchem.protocols import *
 
 from pwchem.viewers.viewers_sequences import SequenceAliView
 from pwchem.utils import RESIDUES1TO3, RESIDUES3TO1, groupResidueIndexes, runOpenBabel, natural_sort, \
-  parseAtomStruct, relabelAtomsPDB
+  parseAtomStruct, relabelAtomsPDB, getChainSegments, renameChains, defaultChainName
 from pwchem.utils.utilsFasta import pairwiseAlign, calculateIdentity
 
 from pwchem.viewers.viewer_smallMols import SmallMoleculesViewer
@@ -597,10 +597,57 @@ SelectMultiChainWizard().addTarget(protocol=ProtDefineStructROIs,
                                    inputs=['inputAtomStruct'],
                                    outputs=['keep_chain_name'])
 
-SelectMultiChainWizard().addTarget(protocol=ProtChemPrepareReceptor,
-                                   targets=['chain_name'],
-                                   inputs=['inputAtomStruct'],
-                                   outputs=['chain_name'])
+
+
+class SelectRenamedMultiChainWizard(SelectMultiChainWizard):
+  _targets, _inputs, _outputs = [], {}, {}
+
+  @classmethod
+  def getInputFilename(cls, protocol, inputObj, structureHandler):
+    fileName = super().getInputFilename(protocol, inputObj, structureHandler)
+    if getattr(protocol, 'renameChains', None) is not None and protocol.renameChains.get():
+      ext = os.path.splitext(fileName)[1]
+      renamedFile = os.path.abspath(protocol.getProject().getTmpPath(f'renamedChains_{protocol.getObjId()}{ext}'))
+      fileName = renameChains(fileName, renamedFile, protocol.getRenameDic())
+    return fileName
+
+SelectRenamedMultiChainWizard().addTarget(protocol=ProtChemPrepareReceptor,
+                                          targets=['chain_name'],
+                                          inputs=['inputAtomStruct'],
+                                          outputs=['chain_name'])
+
+
+class SelectChainSegmentWizard(SelectChainWizardQT):
+  _targets, _inputs, _outputs = [], {}, {}
+
+  def show(self, form, *params):
+    inputParams, outputParams = self.getInputOutput(form)
+    protocol = form.protocol
+    inputObj = getattr(protocol, inputParams[0]).get()
+    try:
+      fileName = self.getInputFilename(protocol, inputObj, AtomicStructHandler())
+      segments = getChainSegments(fileName, model=0)
+    except Exception as e:
+      print("ERROR: ", e)
+      return
+
+    segList = [String(json.dumps(seg)) for seg in segments]
+    provider = ListTreeProviderString(segList)
+    dlg = dialog.ListDialog(form.root, "Structure chains", provider,
+                            "Select the chain to rename (chains listed in file order, "
+                            "chains sharing the same ID are listed separately)")
+    if not dlg.values:
+      return
+
+    segDic = json.loads(dlg.values[0].get())
+    form.setVar(outputParams[0], json.dumps(segDic))
+    if len(outputParams) > 1:
+      form.setVar(outputParams[1], defaultChainName(segDic['segment']))
+
+SelectChainSegmentWizard().addTarget(protocol=ProtChemPrepareReceptor,
+                                     targets=['chainToRename'],
+                                     inputs=['inputAtomStruct'],
+                                     outputs=['chainToRename', 'newChainName'])
 
 SelectMultiChainWizard().addTarget(protocol=ProtCocadaInteractions,
                                    targets=['chainsParam'],
