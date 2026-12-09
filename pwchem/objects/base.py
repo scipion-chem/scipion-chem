@@ -1153,6 +1153,17 @@ class StructROI(data.EMFile):
   def getProteinFile(self):
     return str(self._proteinFile)
 
+  def getStructModel(self):
+    protFile = self.getProteinFile()
+    parser = PDBParser if protFile.endswith('.pdb') else MMCIFParser
+    return parser().get_structure(getBaseName(protFile), protFile)[0]
+
+  def getResidueType(self, resId, structModel):
+      chain_id, resseq = resId.split("_")
+      chain = structModel[chain_id]
+      residue = chain[int(resseq)]
+      return residue.get_resname()
+
   def getKwargs(self, props, am):
     nkwargs = {}
     for k in props:
