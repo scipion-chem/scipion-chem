@@ -127,7 +127,7 @@ class Plugin(pwem.Plugin):
 
         # Installing package
         installer.addCommand(f'conda install -y conda-forge::networkx={NETWORKX_DIC["version"]} '
-                             f'conda-forge::python-louvain=0.16') \
+                             f'conda-forge::python-louvain=0.16' "numpy<2") \
             .addPackage(env, dependencies=['conda'], default=default)
 
     @classmethod
