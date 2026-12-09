@@ -274,6 +274,19 @@ class ProtCalculateSASA(EMProtocol):
                 vals.append(val)
         return vals
 
+    def getRelSASARows(self):
+        """Rows (chain, resNum, resName, SASA, relative SASA) for every residue with a reference maximum SASA"""
+        struct = PDBParser(QUIET=True).get_structure('inpdb', os.path.abspath(self._getExtraPath('inpdb.pdb')))[0]
+        sasaDic, rows = self.getSASADic(), []
+        for chain in struct:
+            for residue in chain:
+                key = '{}:{}'.format(chain.get_id(), residue.get_id()[1])
+                maxAsa = MAX_ASA_TIEN2013.get(residue.get_resname())
+                if maxAsa and key in sasaDic:
+                    rows.append((chain.get_id(), residue.get_id()[1], residue.get_resname(),
+                                 sasaDic[key], sasaDic[key] / maxAsa))
+        return rows
+
     def getRelSASAFile(self):
         return os.path.abspath(self._getExtraPath('sasa_relative.txt'))
 
