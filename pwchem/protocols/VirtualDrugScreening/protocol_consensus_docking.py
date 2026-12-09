@@ -434,7 +434,7 @@ class ProtocolConsensusDocking(EMProtocol):
         for molFile in glob.glob(os.path.join(molsDir, '*')):
             uName = getBaseName(molFile)
             if uName not in recDic:
-                raise Exception(f'No input molecule found for the converted file {molFile}')
+                raise ValueError(f'No input molecule found for the converted file {molFile}')
 
             rot, tran = self.getTransform(recDic[uName])
             self.transformMolFile(molFile, rot, tran)
@@ -468,7 +468,7 @@ class ProtocolConsensusDocking(EMProtocol):
             refChains, movChains = self.getReferenceChains(), self.getChains(recFile)
             refCAs, movCAs = self.pairCAs(refChains, movChains)
             if len(refCAs) < 3:
-                raise Exception(f'Only {len(refCAs)} CA atoms could be paired between {recFile} and the '
+                raise ValueError(f'Only {len(refCAs)} CA atoms could be paired between {recFile} and the '
                                 f'reference {self.getReferenceFile()}. Check that both structures are the '
                                 f'same protein.')
 
@@ -571,7 +571,7 @@ class ProtocolConsensusDocking(EMProtocol):
     def transformMolFile(self, molFile, rot, tran):
         '''Apply a rotation and a translation to the coordinates of a (multi)molecule SDF file'''
         if not molFile.lower().endswith(('.sdf', '.sd')):
-            raise Exception(f'Receptor alignment is only implemented for SDF poses, got {molFile}')
+            raise NotImplementedError(f'Receptor alignment is only implemented for SDF poses, got {molFile}')
 
         with open(molFile) as f:
             lines = f.readlines()
@@ -584,7 +584,7 @@ class ProtocolConsensusDocking(EMProtocol):
                 break
 
             if 'V3000' in lines[countsIdx]:
-                raise Exception(f'V3000 SDF files are not supported by the receptor alignment: {molFile}')
+                raise NotImplementedError(f'V3000 SDF files are not supported by the receptor alignment: {molFile}')
 
             nAtoms = int(lines[countsIdx][0:3])
             outLines += lines[i:countsIdx + 1]
@@ -667,7 +667,7 @@ class ProtocolConsensusDocking(EMProtocol):
         sums = []
         for clusterId in set(clusters):
             mask = np.array(clusters) == clusterId
-            clusterIndices = np.where(mask)[0]
+            clusterIndices = np.nonzero(mask)[0]
 
             for i in clusterIndices:
                 # Sum distances to all other elements in same cluster

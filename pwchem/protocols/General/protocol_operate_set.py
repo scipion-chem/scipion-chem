@@ -373,12 +373,8 @@ class ProtChemOperateSet(EMProtocol):
                 value = item.getAttributeValue(self.filterColumn.get())
                 if value is None:
                     continue
-                if threshold is None:
-                    # Fewer ranked items than asked for: every one of them is selected
-                    self.addItem(outputDict, opId, item)
-                elif descending and value>threshold:
-                    self.addItem(outputDict, opId, item)
-                elif not descending and value<threshold:
+                # With fewer ranked items than asked for (no threshold) every one of them is selected
+                if threshold is None or (descending and value > threshold) or (not descending and value < threshold):
                     self.addItem(outputDict, opId, item)
 
         elif self.operation.get() == BEST:
