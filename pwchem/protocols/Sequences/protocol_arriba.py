@@ -151,7 +151,7 @@ class ProtArriba(GATKPreparationMixin, EMProtocol):
     BLACKLIST_CUSTOM = 1
     BLACKLIST_NONE = 2
     BLACKLIST_MODES = ['Automatic (bundled, by assembly)', 'Custom file', 'Disabled']
-    STRANDEDNESS = ['auto', 'no', 'yes', 'reverse']
+    STRANDEDNESS_MODES = ['auto', 'no', 'yes', 'reverse']
     CONFIDENCES = ['low', 'medium', 'high']
 
     # Assembly aliases of the database files bundled with Arriba.
@@ -208,7 +208,7 @@ class ProtArriba(GATKPreparationMixin, EMProtocol):
 
         form.addSection(label='Calling')
         form.addParam(
-            'strandedness', EnumParam, choices=self.STRANDEDNESS, default=0,
+            'strandedness', EnumParam, choices=self.STRANDEDNESS_MODES, default=0,
             label='Library strandedness:', help='Arriba -s. auto infers it from the data.'
         )
         form.addParam(
@@ -277,8 +277,8 @@ class ProtArriba(GATKPreparationMixin, EMProtocol):
         if errors:
             raise RuntimeError('Invalid Arriba inputs: ' + '; '.join(errors))
         os.makedirs(self._getExtraPath(), exist_ok=True)
-        with open(self._getCommandFile(), 'w'):
-            pass
+        with open(self._getCommandFile(), 'w') as commandFile:
+            commandFile.write('')
         alignment = self.inputAlignment.get()
         header = self._getExtraPath('input.header.sam')
         self.runTool('samtools', ['view', '-H', '-o', header, alignment.getFileName()])
@@ -298,7 +298,7 @@ class ProtArriba(GATKPreparationMixin, EMProtocol):
             '-g', alignment.getReferenceGtf(),
             '-o', self._getFusionsFile(),
             '-O', self._getDiscardedFile(),
-            '-s', self.STRANDEDNESS[self.strandedness.get()],
+            '-s', self.STRANDEDNESS_MODES[self.strandedness.get()],
             '-S', self.minSupport.get(),
             '-E', self.maxEvalue.get(),
             '-F', self.fragmentLength.get(),
@@ -383,8 +383,8 @@ class ProtArriba(GATKPreparationMixin, EMProtocol):
             for line in handle:
                 if not line.startswith('@PG\t'):
                     continue
-                tags = dict(field.split(':', 1) for field in line.rstrip('\r\n').split('\t')[1:]
-                            if ':' in field)
+                tags = {key: value for key, value in
+                        (field.split(':', 1) for field in line.rstrip('\r\n').split('\t')[1:] if ':' in field)}
                 programs.append(' '.join((tags.get('ID', ''), tags.get('PN', ''), tags.get('CL', ''))))
                 if tags.get('ID', '').startswith('STAR') or tags.get('PN') == 'STAR':
                     starCommands.append(tags.get('CL', ''))
@@ -593,10 +593,14 @@ class ProtArriba(GATKPreparationMixin, EMProtocol):
     # -------------------------------------------------------
 
     def _validate(self):
-        errors = []
         alignment = self.inputAlignment.get()
         if alignment is None:
             return ['A STAR AlignmentFile is required.']
+        return self._validateAlignment(alignment) + self._validateParameters()
+
+    @staticmethod
+    def _validateAlignment(alignment):
+        errors = []
         for path, label in ((alignment.getFileName(), 'BAM'),
                             (alignment.getReferenceFasta(), 'Reference FASTA'),
                             (alignment.getReferenceGtf(), 'Reference GTF')):
@@ -606,6 +610,10 @@ class ProtArriba(GATKPreparationMixin, EMProtocol):
             errors.append('The alignment must be BAM.')
         if alignment.getAligner() and alignment.getAligner() != 'STAR':
             errors.append('Arriba requires a STAR alignment (found {}).'.format(alignment.getAligner()))
+        return errors
+
+    def _validateParameters(self):
+        errors = []
         if self.blacklistMode.get() == self.BLACKLIST_CUSTOM and not (
                 self.blacklistFile.get() and os.path.isfile(self.blacklistFile.get())):
             errors.append('Select an existing blacklist file.')
@@ -637,8 +645,8 @@ class ProtArriba(GATKPreparationMixin, EMProtocol):
                     databases.get('assemblyKey') or 'none',
                     *[os.path.basename(databases[key]) if databases.get(key) else 'not used'
                       for key in ('blacklist', 'knownFusions', 'proteinDomains')]))
-            except (OSError, ValueError, KeyError):
-                pass
+            except (OSError, ValueError, KeyError) as error:
+                summary.append('Database information unavailable: {}'.format(error))
         return summary
 
     def _methods(self):

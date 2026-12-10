@@ -158,12 +158,13 @@ class ProtPVACSeq(GATKPreparationMixin, EMProtocol):
                       default=self.ANNOTATION_GTF, label='VEP annotation source:',
                       help='GTF uses the annotation of the selected genome and needs no download. '
                            'A cache must match the VEP release (116) and the assembly.')
-        form.addParam('cacheDirectory', PathParam, condition='annotationSource == %d' % self.ANNOTATION_CACHE,
+        cacheCondition = 'annotationSource == %d' % self.ANNOTATION_CACHE
+        form.addParam('cacheDirectory', PathParam, condition=cacheCondition,
                       label='VEP cache root:')
         form.addParam('species', StringParam, default='mus_musculus',
-                      condition='annotationSource == %d' % self.ANNOTATION_CACHE, label='Ensembl species:')
+                      condition=cacheCondition, label='Ensembl species:')
         form.addParam('cacheVersion', IntParam, default=116,
-                      condition='annotationSource == %d' % self.ANNOTATION_CACHE, label='Cache release:')
+                      condition=cacheCondition, label='Cache release:')
 
         form.addSection(label='Peptides')
         form.addParam('peptideLength', IntParam, default=25, label='Peptide length (aa):',
@@ -198,8 +199,8 @@ class ProtPVACSeq(GATKPreparationMixin, EMProtocol):
         if errors:
             raise RuntimeError('Invalid pVACseq inputs: ' + '; '.join(errors))
         os.makedirs(self._getExtraPath(), exist_ok=True)
-        with open(self._getCommandFile(), 'w'):
-            pass
+        with open(self._getCommandFile(), 'w') as commandFile:
+            commandFile.write('')
         settings = {'sample': self.resolveSample(self.inputVCF.get(), self.sampleName.get())}
         genome = self._getGenome()
         reference = self.getPreparedReference()
@@ -356,15 +357,22 @@ class ProtPVACSeq(GATKPreparationMixin, EMProtocol):
                     continue
                 columns = line.rstrip('\r\n').split('\t')
                 variant = '{}:{}:{}>{}'.format(columns[0], columns[1], columns[3], columns[4])
-                info = dict(item.split('=', 1) if '=' in item else (item, '') for item in columns[7].split(';'))
-                for entry in info.get('CSQ', '').split(','):
-                    values = dict(zip(fields, entry.split('|')))
-                    position = values.get('Protein_position', '').split('-')[0]
-                    if values.get('Feature') and position:
-                        key = (values['Feature'], position)
-                        if variant not in index.setdefault(key, []):
-                            index[key].append(variant)
+                for key in cls._csqProteinKeys(columns[7], fields):
+                    if variant not in index.setdefault(key, []):
+                        index[key].append(variant)
         return index
+
+    @staticmethod
+    def _csqProteinKeys(infoField, fields):
+        """(transcript, first protein position) of every CSQ entry of a VCF INFO field."""
+        info = {key: value for key, _, value in (item.partition('=') for item in infoField.split(';'))}
+        keys = []
+        for entry in info.get('CSQ', '').split(','):
+            values = dict(zip(fields, entry.split('|')))
+            position = values.get('Protein_position', '').split('-')[0]
+            if values.get('Feature') and position:
+                keys.append((values['Feature'], position))
+        return keys
 
     @staticmethod
     def readFasta(path):
@@ -507,27 +515,44 @@ class ProtPVACSeq(GATKPreparationMixin, EMProtocol):
             errors.append(str(error) or 'Select a reference genome.')
             genome = None
         if genome is not None:
-            if not genome.getFastaFile() or not os.path.isfile(genome.getFastaFile()):
-                errors.append('The selected genome has no FASTA file.')
-            if self.annotationSource.get() == self.ANNOTATION_GTF and not (
-                    genome.hasGtfFile() and os.path.isfile(genome.getGtfFile())):
-                errors.append('The selected genome has no GTF; use a VEP cache instead.')
-            if vcf is not None and vcf.getAssembly() and genome.getAssembly() \
-                    and vcf.getAssembly() != genome.getAssembly():
-                errors.append('VCF and genome assemblies differ.')
-        if self.annotationSource.get() == self.ANNOTATION_CACHE and genome is not None:
+            errors.extend(self._validateGenome(genome, vcf))
+        errors.extend(self._validateParameters())
+        errors.extend(self._validateOptionalInputs())
+        return errors
+
+    def _validateGenome(self, genome, vcf):
+        errors = []
+        if not genome.getFastaFile() or not os.path.isfile(genome.getFastaFile()):
+            errors.append('The selected genome has no FASTA file.')
+        if self.annotationSource.get() == self.ANNOTATION_GTF and not (
+                genome.hasGtfFile() and os.path.isfile(genome.getGtfFile())):
+            errors.append('The selected genome has no GTF; use a VEP cache instead.')
+        if vcf is not None and vcf.getAssembly() and genome.getAssembly() \
+                and vcf.getAssembly() != genome.getAssembly():
+            errors.append('VCF and genome assemblies differ.')
+        if self.annotationSource.get() == self.ANNOTATION_CACHE:
             info = os.path.join(self.cacheDirectory.get() or '', self.species.get() or '',
                                 '{}_{}'.format(self.cacheVersion.get(), genome.getAssembly()), 'info.txt')
             if not os.path.isfile(info):
                 errors.append('VEP cache info.txt not found: {}'.format(info))
+        return errors
+
+    def _validateParameters(self):
+        errors = []
         length = self.peptideLength.get()
         if length is None or length < 9 or length % 2 == 0:
             errors.append('Peptide length must be an odd number of at least 9.')
         downstream = (self.downstreamLength.get() or '').strip()
         if downstream != 'full' and not downstream.isdigit():
             errors.append('Maximum frameshift length must be a positive integer or "full".')
-        if not re.fullmatch(r'[A-Za-z0-9_]+(,[A-Za-z0-9_]+)*', (self.biotypes.get() or '').replace(' ', '')):
+        if not re.fullmatch(r'\w+(,\w+)*', (self.biotypes.get() or '').replace(' ', ''), re.ASCII):
             errors.append('Biotypes must be a comma-separated list.')
+        if self.numberOfThreads.get() < 1:
+            errors.append('At least one thread is required.')
+        return errors
+
+    def _validateOptionalInputs(self):
+        errors = []
         fusions = self.inputFusions.get()
         if fusions is not None and not (fusions.getPeptidesFile() and os.path.isfile(fusions.getPeptidesFile())):
             errors.append('The Arriba fusion peptides file is missing.')
@@ -535,8 +560,6 @@ class ProtPVACSeq(GATKPreparationMixin, EMProtocol):
             minimum = self.minimumFPKM.get()
             if minimum is None or not math.isfinite(minimum) or minimum < 0:
                 errors.append('Minimum FPKM must be finite and nonnegative.')
-        if self.numberOfThreads.get() < 1:
-            errors.append('At least one thread is required.')
         return errors
 
     def _summary(self):

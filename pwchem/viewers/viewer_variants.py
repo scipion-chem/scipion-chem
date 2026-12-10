@@ -50,6 +50,7 @@ SUBSTITUTIONS = ['C>A', 'C>G', 'C>T', 'T>A', 'T>C', 'T>G']
 AF_CONCORDANCE = 'Allele fraction concordance'
 ANNOTATION_ROWS = 'Annotation rows'
 CANDIDATE_EXPRESSION = 'Candidate expression'
+ARRIBA_FUSIONS = 'Arriba fusions'
 
 
 # -------------------------------------------------------
@@ -703,7 +704,7 @@ class ArribaViewer(ProtocolViewer):
 
     def _summary(self, paramName=None):
         rows = [(line,) for line in self.protocol._summary()]
-        TableView(headerList=['Arriba fusions'], dataList=rows, title='Arriba summary',
+        TableView(headerList=[ARRIBA_FUSIONS], dataList=rows, title='Arriba summary',
                   height=max(3, len(rows)), width=1000)
         return []
 
@@ -718,7 +719,7 @@ class ArribaViewer(ProtocolViewer):
         confidence = [(name, sum(1 for row in fusions if row['confidence'] == name))
                       for name in self.protocol.CONFIDENCES]
         frames = Counter(row['reading_frame'] for row in fusions)
-        plot = EmPlotter(x=1, y=3, windowTitle='Arriba fusions', figsize=(16, 5))
+        plot = EmPlotter(x=1, y=3, windowTitle=ARRIBA_FUSIONS, figsize=(16, 5))
         plotCounts(plot.createSubPlot('Type', 'Fusions', ''), types, 'Event type', 'Fusions')
         plotCounts(plot.createSubPlot('Confidence', 'Fusions', ''), confidence, 'Confidence', 'Fusions')
         plotCounts(plot.createSubPlot('Reading frame', 'Fusions', ''), frames, 'Reading frame', 'Fusions')
@@ -729,7 +730,7 @@ class ArribaViewer(ProtocolViewer):
             fusions = self._readFusions()
         except (OSError, RuntimeError) as error:
             return [self.errorMessage(str(error), 'Fusions')]
-        showSearchableTable(self.getTkRoot(), 'Arriba fusions', FUSION_COLUMNS,
+        showSearchableTable(self.getTkRoot(), ARRIBA_FUSIONS, FUSION_COLUMNS,
                             [[row.get(column, '') for column in FUSION_COLUMNS] for row in fusions])
         return []
 

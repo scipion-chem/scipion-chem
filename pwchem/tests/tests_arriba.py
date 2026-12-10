@@ -149,8 +149,9 @@ class TestArribaHeader(unittest.TestCase):
     def testWithoutChimeras(self):
         with self.assertRaisesRegex(RuntimeError, 'without chimeric output'):
             self.check(self.SQ + '@PG\tID:STAR\tPN:STAR\tCL:STAR   --runThreadN 4\n')
+        junctionsOnly = self.SQ + self.STAR.replace('WithinBAM', 'Junctions')
         with self.assertRaisesRegex(RuntimeError, 'without chimeric output'):
-            self.check(self.SQ + self.STAR.replace('WithinBAM', 'Junctions'))
+            self.check(junctionsOnly)
 
     def testNotStar(self):
         with self.assertRaisesRegex(RuntimeError, 'no STAR'):
