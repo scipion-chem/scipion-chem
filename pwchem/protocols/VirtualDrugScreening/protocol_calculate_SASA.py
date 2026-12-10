@@ -31,6 +31,7 @@ This protocol is used to calculate the SASA of an AtomStruct
 
 """
 import os, json
+from Bio.PDB import PDBParser
 
 from pyworkflow.utils import Message
 from pyworkflow.protocol import params
@@ -38,7 +39,7 @@ from pwem.convert.atom_struct import toCIF, AtomicStructHandler, addScipionAttri
 from pwem.protocols import EMProtocol
 from pwem.objects import AtomStruct
 
-from pwchem.objects import SequenceChem
+from pwchem.objects import SequenceChem, SetOfStructROIs, StructROI
 from pwchem.utils import *
 from pwchem.constants import MGL_DIC
 
@@ -95,6 +96,12 @@ class ProtCalculateSASA(EMProtocol):
     outputSequence (optional):
         Sequence of a selected chain with per-residue SASA annotations.
 
+    outputStructROIs (optional):
+        SetOfStructROIs with a single ROI made of the residues whose relative SASA is above the
+        cutoff (default 0.4, as in the HADDOCK tutorials). Relative SASA is the residue SASA divided
+        by its maximum possible SASA (Tien et al. 2013), so it may differ slightly from the
+        side-chain relative accessibility reported by other tools.
+
     Use Cases
     ---------
     - Identification of solvent-exposed residues
@@ -106,7 +113,8 @@ class ProtCalculateSASA(EMProtocol):
     _label = 'Calculate SASA'
     _ATTRNAME = 'SASA'
     _OUTNAME = 'outputAtomStruct'
-    _possibleOutputs = {_OUTNAME: AtomStruct}
+    _ROINAME = 'outputStructROIs'
+    _possibleOutputs = {_OUTNAME: AtomStruct, _ROINAME: SetOfStructROIs}
 
     # -------------------------- DEFINE param functions ----------------------
     def _defineParams(self, form):
@@ -124,11 +132,26 @@ class ProtCalculateSASA(EMProtocol):
         group.addParam('chain_name', params.StringParam, condition='extractSequence',
                        label='Structure chain:', help="Chain of the structure to extract ")
 
+        group = form.addGroup('Exposed residues cutoff')
+        group.addParam('applyCutoff', params.BooleanParam, default=False,
+                       label='Select exposed residues with a SASA cutoff: ',
+                       help='Whether to output a structural ROI with the residues whose relative SASA '
+                            'is above the cutoff, to be used as input of other protocols (e.g. docking restraints)')
+        group.addParam('sasaCutoff', params.FloatParam, default=0.4, condition='applyCutoff',
+                       label='Relative SASA cutoff: ',
+                       help='Residues with a relative SASA (residue SASA / maximum residue SASA) above '
+                            'this value are kept. 0.4 is the default used in the HADDOCK tutorials.')
+        group.addParam('roiChain', params.StringParam, default='', condition='applyCutoff',
+                       label='Structure chain:',
+                       help='Chain whose exposed residues are selected. If empty, all the chains are used.')
+
     # --------------------------- STEPS functions ------------------------------
     def _insertAllSteps(self):
         # Insert processing steps
         self._insertFunctionStep('calculateSASAStep')
         self._insertFunctionStep('defineOutputStep')
+        if self.applyCutoff.get():
+            self._insertFunctionStep('defineExposedROIStep')
 
     def calculateSASAStep(self, inProt=True):
         outSASA = self.getSASAFile(inProt)
@@ -143,6 +166,53 @@ class ProtCalculateSASA(EMProtocol):
             cleanPDB(inputAS, inFile, waters=True, hetatm=True)
 
             calculate_SASA(inFile, outSASA)
+
+    def defineExposedROIStep(self):
+        inFile = os.path.abspath(self._getExtraPath('inpdb.pdb'))
+        if not os.path.exists(inFile):
+            cleanPDB(self.inputAtomStruct.get().getFileName(), inFile, waters=True, hetatm=True)
+        calculate_relative_SASA(inFile, self.getRelSASAFile())
+
+        chain, cutoff = self.getROIChain(), self.sasaCutoff.get()
+        exposed = [res for res, val in self.getRelSASADic().items()
+                   if val > cutoff and (not chain or res.split(':')[0] == chain)]
+        if not exposed:
+            self.warning('No residues with relative SASA above {}{}. No ROI was generated.'.
+                         format(cutoff, ' in chain {}'.format(chain) if chain else ''))
+            return
+
+        exposedSet = set(exposed)
+        coords, atomIds, resIds = [], [], []
+        struct = PDBParser(QUIET=True).get_structure('inpdb', inFile)[0]
+        for ch in struct:
+            for residue in ch:
+                key = '{}:{}'.format(ch.get_id(), residue.get_id()[1])
+                if key in exposedSet:
+                    resIds.append('{}_{}'.format(ch.get_id(), residue.get_id()[1]))
+                    for atom in residue:
+                        coords.append(list(atom.get_coord()))
+                        atomIds.append(str(atom.serial_number))
+
+        for chId in sorted({r.split(':')[0] for r in exposed}):
+            chRes = [r.split(':')[1] for r in exposed if r.split(':')[0] == chId]
+            self.info('Chain {} - {} exposed residues (relative SASA > {}): {}'.
+                      format(chId, len(chRes), cutoff, ','.join(chRes)))
+
+        pocketFile = self._getExtraPath('pocketFile_exposed.cif')
+        createPocketFile(coords, 1, pocketFile)
+        roi = StructROI(pocketFile, proteinFile=None, pClass='SASA')
+        roi.setProteinFile(inFile)
+        roi.setContactAtoms('-'.join(atomIds))
+        roi.setContactResidues('-'.join(resIds))
+        roi.setVolume(roi.getPocketVolume())
+        roi.setObjLabel('Exposed residues (relSASA > {})'.format(cutoff))
+        roi.setObjComment('{} residues with relative SASA above {}'.format(len(resIds), cutoff))
+
+        outROIs = SetOfStructROIs(filename=self._getPath('StructROIs.sqlite'))
+        outROIs.append(roi)
+        outROIs.buildPDBhetatmFile()
+        self._defineOutputs(**{self._ROINAME: outROIs})
+        self._defineSourceRelation(self.inputAtomStruct, outROIs)
 
     def defineOutputStep(self):
         inpStruct = self.inputAtomStruct.get()
@@ -185,6 +255,8 @@ class ProtCalculateSASA(EMProtocol):
 
     def _validate(self):
         errors = []
+        if self.applyCutoff.get() and not 0 <= self.sasaCutoff.get() <= 1.5:
+            errors.append('The relative SASA cutoff should be a value between 0 and 1.5')
         return errors
 
     # --------------------------- UTILS functions -----------------------------------
@@ -201,6 +273,38 @@ class ProtCalculateSASA(EMProtocol):
             if res.split(':')[0] == chain:
                 vals.append(val)
         return vals
+
+    def getRelSASARows(self):
+        """Rows (chain, resNum, resName, SASA, relative SASA) for every residue with a reference maximum SASA"""
+        struct = PDBParser(QUIET=True).get_structure('inpdb', os.path.abspath(self._getExtraPath('inpdb.pdb')))[0]
+        sasaDic, rows = self.getSASADic(), []
+        for chain in struct:
+            for residue in chain:
+                key = '{}:{}'.format(chain.get_id(), residue.get_id()[1])
+                maxAsa = MAX_ASA_TIEN2013.get(residue.get_resname())
+                if maxAsa and key in sasaDic:
+                    rows.append((chain.get_id(), residue.get_id()[1], residue.get_resname(),
+                                 sasaDic[key], sasaDic[key] / maxAsa))
+        return rows
+
+    def getRelSASAFile(self):
+        return os.path.abspath(self._getExtraPath('sasa_relative.txt'))
+
+    def getRelSASADic(self):
+        relDic = {}
+        with open(self.getRelSASAFile()) as fIn:
+            for line in fIn:
+                relDic[line.split()[0]] = float(line.split()[1])
+        return relDic
+
+    def getROIChain(self):
+        value = self.roiChain.get()
+        if not value:
+            return ''
+        try:
+            return json.loads(value)['chain']
+        except ValueError:
+            return value.strip()
 
     def getSASADic(self):
         sasaDic = {}

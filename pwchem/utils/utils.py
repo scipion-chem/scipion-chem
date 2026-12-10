@@ -1447,6 +1447,30 @@ def calculate_SASA(structFile, outFile):
           resId = residue.get_id()[1]
           f.write('{}:{}\t{}\n'.format(chainID, resId, residue.sasa))
 
+MAX_ASA_TIEN2013 = {'ALA': 129.0, 'ARG': 274.0, 'ASN': 195.0, 'ASP': 193.0, 'CYS': 167.0, 'GLN': 225.0,
+                    'GLU': 223.0, 'GLY': 104.0, 'HIS': 224.0, 'ILE': 197.0, 'LEU': 201.0, 'LYS': 236.0,
+                    'MET': 224.0, 'PHE': 240.0, 'PRO': 159.0, 'SER': 155.0, 'THR': 172.0, 'TRP': 285.0,
+                    'TYR': 263.0, 'VAL': 174.0}
+
+def calculate_relative_SASA(structFile, outFile):
+  """Writes the relative SASA of each residue (residue SASA / maximum residue SASA from Tien et al. 2013),
+  as 'chain:resNum<TAB>value'. Residues without a reference maximum are skipped."""
+  if structFile.endswith('.cif'):
+    p = MMCIFParser(QUIET=1)
+  else:
+    p = PDBParser(QUIET=1)
+  struct = p.get_structure("SASAstruct", structFile)
+
+  sr = ShrakeRupley()
+  sr.compute(struct, level="R")
+
+  with open(outFile, 'w') as f:
+    for chain in struct[0]:
+      for residue in chain:
+        maxAsa = MAX_ASA_TIEN2013.get(residue.get_resname())
+        if maxAsa:
+          f.write('{}:{}\t{}\n'.format(chain.get_id(), residue.get_id()[1], residue.sasa / maxAsa))
+
 def runInParallel(func, *args, paramList, jobs):
   """
   This function creates a pool of workers to run the given function in parallel.
