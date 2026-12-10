@@ -46,7 +46,7 @@ from pwchem.protocols import *
 
 from pwchem.viewers.viewers_sequences import SequenceAliView
 from pwchem.utils import RESIDUES1TO3, RESIDUES3TO1, groupResidueIndexes, runOpenBabel, natural_sort, \
-  parseAtomStruct, relabelAtomsPDB
+  parseAtomStruct, relabelAtomsPDB, getChainSegments, getRenamedSegments, defaultChainName
 from pwchem.utils.utilsFasta import pairwiseAlign, calculateIdentity
 
 from pwchem.viewers.viewer_smallMols import SmallMoleculesViewer
@@ -483,6 +483,15 @@ class SelectMultiResidueWizardQT(SelectResidueWizardQT):
       return default
 
 
+class SelectResidueIndexesWizardQT(SelectMultiResidueWizardQT):
+  """Same selection, written as the plain list of residue numbers of the input structure, with the
+  consecutive ones collapsed into ranges (e.g. "333-526" or "333-400,450-526")."""
+  _targets, _inputs, _outputs = [], {}, {}
+
+  def formatSelection(self, resDics, chainStr):
+    return groupResidueIndexes([rD['index'] for rD in resDics])
+
+
 class SelectSpecificResiduesWizardQT(SelectMultiResidueWizardQT):
   """Same selection, written as the "chain:residueNumber" list used for the flexible
   residues of vina-like dockings (e.g. "A:12,A:15")."""
@@ -558,6 +567,11 @@ SelectChainWizardQT().addTarget(protocol=ProtMapSequenceROI,
                                 inputs=['inputAtomStruct', 'inputSequenceROIs'],
                                 outputs=['chain_name'])
 
+SelectChainWizardQT().addTarget(protocol=ProtAnnotateStructROIsWithSeqROIs,
+                                targets=['chain_name'],
+                                inputs=['inputStructROIs', 'inputSequenceROIs'],
+                                outputs=['chain_name'])
+
 
 class SelectMultiChainWizard(SelectChainWizardQT):
   _targets, _inputs, _outputs = [], {}, {}
@@ -594,10 +608,73 @@ SelectMultiChainWizard().addTarget(protocol=ProtDefineStructROIs,
                                    inputs=['inputAtomStruct'],
                                    outputs=['keep_chain_name'])
 
-SelectMultiChainWizard().addTarget(protocol=ProtChemPrepareReceptor,
-                                   targets=['chain_name'],
-                                   inputs=['inputAtomStruct'],
-                                   outputs=['chain_name'])
+
+
+class SelectRenamedMultiChainWizard(SelectMultiChainWizard):
+  _targets, _inputs, _outputs = [], {}, {}
+
+  def show(self, form, *params):
+    protocol = form.protocol
+    if getattr(protocol, 'renameChains', None) is None or not protocol.renameChains.get():
+      return super().show(form, *params)
+
+    inputParams, outputParam = self.getInputOutput(form)
+    inputObj = getattr(protocol, inputParams[0]).get()
+    try:
+      fileName = self.getInputFilename(protocol, inputObj, AtomicStructHandler())
+      segments = getRenamedSegments(fileName, protocol.getRenameDic())
+    except Exception as e:
+      print("ERROR: ", e)
+      return
+
+    segList = [String(json.dumps(seg)) for seg in segments]
+    provider = ListTreeProviderString(segList)
+    dlg = dialog.ListDialog(form.root, "Chains to keep", provider,
+                            "Select the chain(s) to keep. Original chain and new name (newChain) are shown")
+    if not dlg.values:
+      return
+
+    segDics = [json.loads(v.get()) for v in dlg.values]
+    form.setVar(outputParam[0], json.dumps({'segments': ', '.join([str(sD['segment']) for sD in segDics]),
+                                            'chains': ', '.join([sD['newChain'] for sD in segDics])}))
+
+SelectRenamedMultiChainWizard().addTarget(protocol=ProtChemPrepareReceptor,
+                                          targets=['chain_name'],
+                                          inputs=['inputAtomStruct'],
+                                          outputs=['chain_name'])
+
+
+class SelectChainSegmentWizard(SelectChainWizardQT):
+  _targets, _inputs, _outputs = [], {}, {}
+
+  def show(self, form, *params):
+    inputParams, outputParams = self.getInputOutput(form)
+    protocol = form.protocol
+    inputObj = getattr(protocol, inputParams[0]).get()
+    try:
+      fileName = self.getInputFilename(protocol, inputObj, AtomicStructHandler())
+      segments = getChainSegments(fileName, model=0)
+    except Exception as e:
+      print("ERROR: ", e)
+      return
+
+    segList = [String(json.dumps(seg)) for seg in segments]
+    provider = ListTreeProviderString(segList)
+    dlg = dialog.ListDialog(form.root, "Structure chains", provider,
+                            "Select the chain to rename (chains listed in file order, "
+                            "chains sharing the same ID are listed separately)")
+    if not dlg.values:
+      return
+
+    segDic = json.loads(dlg.values[0].get())
+    form.setVar(outputParams[0], json.dumps(segDic))
+    if len(outputParams) > 1:
+      form.setVar(outputParams[1], defaultChainName(segDic['segment']))
+
+SelectChainSegmentWizard().addTarget(protocol=ProtChemPrepareReceptor,
+                                     targets=['chainToRename'],
+                                     inputs=['inputAtomStruct'],
+                                     outputs=['chainToRename', 'newChainName'])
 
 SelectMultiChainWizard().addTarget(protocol=ProtCocadaInteractions,
                                    targets=['chainsParam'],
@@ -608,7 +685,9 @@ class PreviewAlignmentWizard(VariableWizard):
   _targets, _inputs, _outputs = [], {}, {}
 
   def getPDBInputAS(self, AS, protocol):
-      if str(type(AS).__name__) == 'SchrodingerAtomStruct':
+      if isinstance(AS, SetOfStructROIs):
+        fileName = os.path.abspath(AS.getProteinFile())
+      elif str(type(AS).__name__) == 'SchrodingerAtomStruct':
         fileName = os.path.abspath(AS.convert2PDB())
       elif AS.getFileName().endswith('.pdbqt'):
         proteinFile = AS.getFileName()
@@ -644,6 +723,16 @@ PreviewAlignmentWizard().addTarget(protocol=ProtMapSequenceROI,
                                    targets=['preview'],
                                    inputs=['chain_name', 'inputAtomStruct', 'inputSequenceROIs'],
                                    outputs=[])
+
+PreviewAlignmentWizard().addTarget(protocol=ProtAnnotateStructROIsWithSeqROIs,
+                                   targets=['preview'],
+                                   inputs=['chain_name', 'inputStructROIs', 'inputSequenceROIs'],
+                                   outputs=[])
+
+SelectMultiChainWizard().addTarget(protocol=ProtAnnotateStructROIsWithSeqROIs,
+                                   targets=['partnerChains'],
+                                   inputs=['inputStructROIs'],
+                                   outputs=['partnerChains'])
 
 
 class SelectElementWizard(VariableWizard):

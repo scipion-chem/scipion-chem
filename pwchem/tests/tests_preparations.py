@@ -33,7 +33,7 @@ from pwem.protocols import ProtImportPdb
 from pwchem.protocols import ProtChemOBabelPrepareLigands, ProtChemRDKitPrepareLigands, ProtChemPrepareReceptor, \
 	ProtocolLigandParametrization
 from pwchem.tests.tests_imports import TestImportBase
-from pwchem.utils import assertHandle
+from pwchem.utils import assertHandle, getChainSegments
 
 class TestOBLigandPreparation(TestImportBase):
 	def OBLigandPreparationGenericTest(self, args):
@@ -142,6 +142,25 @@ class TestPrepareReceptor(BaseTest):
 		self._waitOutput(self.protPrepareReceptor, 'outputStructure', sleepTime=10)
 		assertHandle(self.assertIsNotNone, getattr(self.protPrepareReceptor, 'outputStructure', None),
 								 cwd=self.protPrepareReceptor.getWorkingDir())
+
+	@classmethod
+	def _runPrepareReceptorRename(cls):
+		protRename = cls.newProtocol(
+			ProtChemPrepareReceptor,
+			inputAtomStruct=cls.protImportPDB.outputPdb,
+			HETATM=True, renameChains=True,
+			renameList='{"segment": 3, "chain": "C", "newChain": "A"}\n',
+			rchains=True, chain_name='{"segments": "3", "chains": "A"}')
+		cls.launchProtocol(protRename)
+		return protRename
+
+	def testRenameChains(self):
+		protRename = self._runPrepareReceptorRename()
+		self._waitOutput(protRename, 'outputStructure', sleepTime=10)
+		assertHandle(self.assertIsNotNone, getattr(protRename, 'outputStructure', None),
+								 cwd=protRename.getWorkingDir())
+		outSegs = [(seg['chain'], seg['residues']) for seg in getChainSegments(protRename.outputStructure.getFileName())]
+		assertHandle(self.assertEqual, outSegs, [('A', 141)], cwd=protRename.getWorkingDir())
 
 class TestLigandParametrization(TestImportBase):
 	@classmethod
