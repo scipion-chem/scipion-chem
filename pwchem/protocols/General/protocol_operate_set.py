@@ -244,6 +244,16 @@ class ProtChemOperateSet(EMProtocol):
                       label='Set with items to remove: ',
                       help='Secondary set to operate')
 
+    # --------------------------- INFO functions ----------------------------
+    def _validate(self):
+        errors = []
+        if self.operation.get() in [UNION, INTERSECTION, BEST]:
+            if not len(self.inputMultiSet):
+                errors.append('*Input sets* cannot be EMPTY.')
+            elif any(pointer.get() is None for pointer in self.inputMultiSet):
+                errors.append('*Input sets* cannot have EMPTY items, a set is not available yet.')
+        return errors
+
     # --------------------------- INSERT steps functions --------------------
     def _insertAllSteps(self):
         self._insertFunctionStep('operateStep')
@@ -304,6 +314,9 @@ class ProtChemOperateSet(EMProtocol):
             for item in self.inputSet.get():
                 opId = self.getAttrValue(item, opAttr)
                 value = item.getAttributeValue(self.filterColumn.get())
+                if value is None:
+                    # An empty value matches no condition, so the item is not kept
+                    continue
 
                 add = False
                 if filterOp in [0, 1, 2, 3, 4, 5]: # ==, >, ...
@@ -345,19 +358,23 @@ class ProtChemOperateSet(EMProtocol):
         elif self.operation.get() == RANK:
             outNumber, descending = self.parseTopRankParam()
 
+            # Items with an empty value are never selected
             V = []
             for entry in self.inputSet.get():
-                V.append(entry.getAttributeValue(self.filterColumn.get()))
+                value = entry.getAttributeValue(self.filterColumn.get())
+                if value is not None:
+                    V.append(value)
             V.sort(reverse=descending)
 
-            threshold = V[outNumber]
+            threshold = V[outNumber] if outNumber < len(V) else None
 
             for item in self.inputSet.get():
                 opId = self.getAttrValue(item, opAttr)
                 value = item.getAttributeValue(self.filterColumn.get())
-                if descending and value>threshold:
-                    self.addItem(outputDict, opId, item)
-                elif not descending and value<threshold:
+                if value is None:
+                    continue
+                # With fewer ranked items than asked for (no threshold) every one of them is selected
+                if threshold is None or (descending and value > threshold) or (not descending and value < threshold):
                     self.addItem(outputDict, opId, item)
 
         elif self.operation.get() == BEST:
@@ -416,7 +433,11 @@ class ProtChemOperateSet(EMProtocol):
 
     def getRefValue(self, idx=1):
         referenceValue = self.filterValue.get() if idx == 1 else self.filterValue2.get()
-        value = self.inputSet.get().getFirstItem().getAttributeValue(self.filterColumn.get())
+        value = None
+        for item in self.inputSet.get():
+            value = item.getAttributeValue(self.filterColumn.get())
+            if value is not None:
+                break
 
         if isinstance(value, float):
             referenceValue = float(referenceValue)
