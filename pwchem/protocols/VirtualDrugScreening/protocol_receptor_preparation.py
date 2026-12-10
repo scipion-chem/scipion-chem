@@ -29,8 +29,8 @@ from pyworkflow.protocol import params
 from pwem.objects.data import AtomStruct
 from pwem.protocols import EMProtocol
 
-from pwchem.utils import cleanPDB, getBaseName, removeStartWithLines, renameChains, getChainSegments, \
-  defaultChainName, PDB_CHAIN_FORMATS, CIF_CHAIN_FORMATS
+from pwchem.utils import cleanPDB, getBaseName, removeStartWithLines, renameChains, getChainSegments, getRenamedSegments, \
+  defaultChainName, PDB_CHAIN_FORMATS, CIF_CHAIN_FORMATS, parseRenumberStarts
 from pwchem import Plugin as pwchemPlugin
 from pwchem.constants import OPENBABEL_DIC
 
@@ -161,7 +161,10 @@ Notes
 
           cGroup.addParam("chain_name", params.StringParam,
                          label="Keep chains: ", important=True, condition="rchains==True",
-                         help="Select the chain(s) you want to keep in the structure")
+                         help="Select the chain(s) you want to keep in the structure. If chains are renamed, "
+                              "the original chains are listed together with their new names, so a chain can "
+                              "be kept and renamed with the name of a removed one (e.g. keep only chain B "
+                              "renamed to A)")
       if a:
           cGroup.addParam("remAltloc", params.BooleanParam,
                          label='Remove alternate locations: ', default=False, expertLevel=params.LEVEL_ADVANCED,
@@ -169,9 +172,18 @@ Notes
                               'removing side-chain duplications present in some high-resolution structures')
       if r:
           cGroup.addParam("renumber", params.BooleanParam,
-                         label='Renumber residues from 1: ', default=False, expertLevel=params.LEVEL_ADVANCED,
-                         help='Renumber the residues of each chain starting at 1 and remove insertion codes. '
+                         label='Renumber residues: ', default=False, expertLevel=params.LEVEL_ADVANCED,
+                         help='Renumber the residues of each chain consecutively and remove insertion codes. '
                               'The numbering will no longer match the original structure')
+          cGroup.addParam("renumberStart", params.StringParam, default='1', condition='renumber',
+                         label='First residue number: ', expertLevel=params.LEVEL_ADVANCED,
+                         help='Number of the first residue of each chain after renumbering.\n'
+                              '- A single number applies to all chains, e.g. "1".\n'
+                              '- Per chain, as "chain:number" separated by commas, e.g. "A:2, B:1". Chains not '
+                              'listed start at 1. Use the chain names after renaming.\n'
+                              'Useful when the structure lacks the first residue(s) of the reference sequence: '
+                              'e.g. an RBD starting at N334 instead of T333 should start at 2 to keep the same '
+                              'numbering as the RBDs that start at T333')
       return cGroup
 
     def _defineParams(self, form):
@@ -239,7 +251,7 @@ Notes
 
     def renameStep(self):
         inFile = os.path.abspath(self.inputAtomStruct.get().getFileName())
-        renameChains(inFile, self.getRenamedFile(), self.getRenameDic())
+        renameChains(inFile, self.getRenamedFile(), self.getRenameDic(), self.getKeepSegments())
 
     def pdbFixerStep(self):
         addResStr = ' --add-residues' if self.addRes else ''
@@ -258,7 +270,9 @@ Notes
         chainModelIds = None
         if self.rchains.get():
             chainJson = json.loads(self.chain_name.get())  # From wizard dictionary
-            if 'chain' in chainJson:
+            if 'segments' in chainJson:
+                chainModelIds = None
+            elif 'chain' in chainJson:
                 chainModelIds = [f'{chainJson["model"]}-{chainJson["chain"].upper().strip()}']
             elif 'model-chain' in chainJson:
                 chainModelIds = [mChain.strip() for mChain in chainJson["model-chain"].upper().split(',')]
@@ -271,7 +285,8 @@ Notes
             inFile = self.getInitialFile()
         cleanFile = self.getCleanedFile()
         cleanPDB(inFile, cleanFile, self.waters.get(), self.HETATM.get(), chainModelIds, het2keep, singleModel=0,
-                 remAltloc=self.remAltloc.get(), renumber=self.renumber.get())
+                 remAltloc=self.remAltloc.get(), renumber=self.renumber.get(),
+                 renumberStart=parseRenumberStarts(self.renumberStart.get()))
 
     def createOutputStep(self):
         fnIn = self.getCleanedFile()
@@ -284,6 +299,18 @@ Notes
 
     def _validate(self):
         errors = []
+        if self.rchains.get():
+            try:
+                json.loads(self.chain_name.get() or '')
+            except ValueError:
+                return ['"Select specific chains" is active but "Keep chains" is empty or invalid: select the '
+                        'chain(s) to keep with its wizard, or disable "Select specific chains"']
+        if self.renumber.get():
+            try:
+                parseRenumberStarts(self.renumberStart.get())
+            except ValueError:
+                errors.append(f'Invalid first residue number "{self.renumberStart.get()}": use a number (e.g. "2") '
+                              f'or "chain:number" pairs separated by commas (e.g. "A:2, B:1")')
         if self.renameChains.get():
             inFile = self.inputAtomStruct.get().getFileName()
             ext = os.path.splitext(inFile)[1].lower()
@@ -305,7 +332,32 @@ Notes
                 elif ext in PDB_CHAIN_FORMATS and len(newName) > 1:
                     errors.append(f'New name "{newName}" for chain {segIdx} is too long: PDB files only accept '
                                   f'one-character chain IDs')
+            if errors:
+                return errors
+
+            try:
+                keepSegments = self.getKeepSegments()
+            except (ValueError, TypeError):
+                return ['Could not parse the chains to keep']
+            finalNames = {}
+            for seg in getRenamedSegments(inFile, renameDic, keepSegments):
+                if seg['type'] == 'polymer':
+                    finalNames.setdefault(seg['newChain'], []).append(seg)
+            for newName, segs in finalNames.items():
+                if len(segs) > 1:
+                    segStr = ', '.join([f'{s["segment"]} (original chain {s["chain"]}, {s["residues"]} residues)'
+                                        for s in segs])
+                    errors.append(f'Chains {segStr} would all be named "{newName}". Rename the other chain(s) '
+                                  f'too, or use "Select specific chains" to keep only one of them')
         return errors
+
+    def getKeepSegments(self):
+        if not self.rchains.get() or not self.chain_name.get():
+            return None
+        chainJson = json.loads(self.chain_name.get())
+        if 'segments' not in chainJson:
+            return None
+        return [int(segIdx) for segIdx in str(chainJson['segments']).split(',') if segIdx.strip()]
 
     def getRenameDic(self):
         renameDic = {}

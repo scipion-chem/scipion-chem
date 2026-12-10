@@ -149,8 +149,8 @@ class TestPrepareReceptor(BaseTest):
 			ProtChemPrepareReceptor,
 			inputAtomStruct=cls.protImportPDB.outputPdb,
 			HETATM=True, renameChains=True,
-			renameList='{"segment": 3, "chain": "C", "newChain": "X"}\n',
-			rchains=True, chain_name='{"model": 0, "chain": "X", "residues": 141}')
+			renameList='{"segment": 3, "chain": "C", "newChain": "A"}\n',
+			rchains=True, chain_name='{"segments": "3", "chains": "A"}')
 		cls.launchProtocol(protRename)
 		return protRename
 
@@ -159,8 +159,8 @@ class TestPrepareReceptor(BaseTest):
 		self._waitOutput(protRename, 'outputStructure', sleepTime=10)
 		assertHandle(self.assertIsNotNone, getattr(protRename, 'outputStructure', None),
 								 cwd=protRename.getWorkingDir())
-		outChains = {seg['chain'] for seg in getChainSegments(protRename.outputStructure.getFileName())}
-		assertHandle(self.assertEqual, outChains, {'X'}, cwd=protRename.getWorkingDir())
+		outSegs = [(seg['chain'], seg['residues']) for seg in getChainSegments(protRename.outputStructure.getFileName())]
+		assertHandle(self.assertEqual, outSegs, [('A', 141)], cwd=protRename.getWorkingDir())
 
 class TestLigandParametrization(TestImportBase):
 	@classmethod

@@ -938,29 +938,51 @@ class CleanStructureSelect(Select):
     """ Keep a single conformation of the atoms with alternate locations """
     return not self.remAltloc or not atom.is_disordered() or atom.get_altloc() in [' ', 'A']
 
+def parseRenumberStarts(startStr):
+  startStr = str(startStr if startStr is not None else '').strip()
+  if not startStr:
+    return 1
+  if ':' not in startStr:
+    return int(startStr)
+  starts = {}
+  for item in startStr.split(','):
+    if item.strip():
+      chainId, start = item.split(':')
+      starts[chainId.strip()] = int(start)
+  return starts
+
 def renumberResidues(struct, select, start=1):
-  """ Renumber from start the residues accepted by select, chain by chain, removing insertion codes """
+  """ Renumber the residues accepted by select, chain by chain, removing insertion codes.
+  start: first number for every chain (int) or per chain ({chainId: firstNumber}, missing chains start at 1) """
   for chain in struct.get_chains():
     if not select.accept_chain(chain):
       continue
-    resNum = start
+    resNum = start.get(chain.id, 1) if isinstance(start, dict) else start
+    toRenumber = []
     for res in list(chain):
       copies = res.disordered_get_list() if hasattr(res, "disordered_get_list") else [res]
-      if not select.accept_residue(copies[0]):
-        continue
-      for r in copies:
-        r.id = (r.id[0], resNum, ' ')
-      resNum += 1
+      if select.accept_residue(copies[0]):
+        toRenumber.append((copies, resNum))
+        resNum += 1
 
-def saveCleanStruct(struct, outFn, select, renumber=False):
+    usedNums = {r.id[1] for r in chain} | {n for _, n in toRenumber}
+    tmpNum = min(usedNums) - len(toRenumber) - 1
+    for i, (copies, _) in enumerate(toRenumber):
+      for r in copies:
+        r.id = (r.id[0], tmpNum - i, ' ')
+    for copies, num in toRenumber:
+      for r in copies:
+        r.id = (r.id[0], num, ' ')
+
+def saveCleanStruct(struct, outFn, select, renumber=False, renumberStart=1):
   if renumber:
-    renumberResidues(struct, select)
+    renumberResidues(struct, select, renumberStart)
   io = PDBIO() if outFn.endswith('pdb') else MMCIFIO()
   io.set_structure(struct)
   io.save(outFn, select)
 
 def cleanPDB(structFile, outFn, waters=False, hetatm=False, chainIds=None, het2keep=[], het2rem=[], singleModel=None,
-             remAltloc=False, renumber=False):
+             remAltloc=False, renumber=False, renumberStart=1):
   """ Extraction of the heteroatoms of .pdb files """
   structName = getBaseName(structFile)
   ext = os.path.splitext(structFile)[1]
@@ -969,7 +991,7 @@ def cleanPDB(structFile, outFn, waters=False, hetatm=False, chainIds=None, het2k
       if singleModel is not None:
           struct = struct[singleModel]
       saveCleanStruct(struct, outFn, CleanStructureSelect(chainIds, hetatm, waters, het2keep, het2rem, remAltloc),
-                      renumber)
+                      renumber, renumberStart)
 
   elif structFile.endswith('.cif'):
       # Detect multiple blocks
@@ -1002,7 +1024,8 @@ def cleanPDB(structFile, outFn, waters=False, hetatm=False, chainIds=None, het2k
                   het2rem=het2rem,
                   singleModel=singleModel,
                   remAltloc=remAltloc,
-                  renumber=renumber
+                  renumber=renumber,
+                  renumberStart=renumberStart
               )
               cleanedBlocks.append(tmpOut)
 
@@ -1017,7 +1040,7 @@ def cleanPDB(structFile, outFn, waters=False, hetatm=False, chainIds=None, het2k
           if singleModel is not None:
               struct = struct[singleModel]
           saveCleanStruct(struct, outFn, CleanStructureSelect(chainIds, hetatm, waters, het2keep, het2rem, remAltloc),
-                          renumber)
+                          renumber, renumberStart)
 
   else:
       print('Unknown format for file ', structFile)
@@ -1559,13 +1582,31 @@ def getChainSegments(structFile, model=None):
     segments = [seg for seg in segments if seg['model'] == model]
   return segments
 
-def renameChains(structFile, outFile, renameDic=None):
+def _completeRenameDic(segments, renameDic):
+  if not renameDic:
+    renameDic = {seg['segment']: defaultChainName(seg['segment']) for seg in segments}
+  return {int(k): str(v).strip() for k, v in renameDic.items()}
+
+def getRenamedSegments(structFile, renameDic=None, keepSegments=None, model=0):
+  segments = getChainSegments(structFile, model=model)
+  renameDic = _completeRenameDic(segments, renameDic)
+  renamed = []
+  for seg in segments:
+    if keepSegments and seg['segment'] not in keepSegments:
+      continue
+    seg = dict(seg)
+    seg['newChain'] = renameDic.get(seg['segment'], seg['chain'])
+    renamed.append(seg)
+  return renamed
+
+def renameChains(structFile, outFile, renameDic=None, keepSegments=None):
   fmt, readData = _readChainAtoms(structFile)
   atoms = readData[-1]
   segments, atomSegs = _groupChainSegments(atoms)
-  if not renameDic:
-    renameDic = {seg['segment']: defaultChainName(seg['segment']) for seg in segments}
-  renameDic = {int(k): str(v).strip() for k, v in renameDic.items()}
+  renameDic = _completeRenameDic(segments, renameDic)
+  keepSegments = {int(k) for k in keepSegments} if keepSegments else None
+  removeIdxs = {atom['line'] for atom, segIdx in zip(atoms, atomSegs)
+                if keepSegments is not None and segIdx not in keepSegments}
 
   if fmt == 'pdb':
     lines = readData[0]
@@ -1574,12 +1615,24 @@ def renameChains(structFile, outFile, renameDic=None):
         line = lines[atom['line']]
         lines[atom['line']] = line[:21] + renameDic[segIdx][0] + line[22:]
     with open(outFile, 'w') as f:
-      f.writelines(lines)
+      f.writelines([line for i, line in enumerate(lines) if i not in removeIdxs])
   else:
     cifDic, chainKey, _ = readData
     for atom, segIdx in zip(atoms, atomSegs):
       if segIdx in renameDic:
         cifDic[chainKey][atom['line']] = renameDic[segIdx]
+
+    if removeIdxs:
+      nAtoms = len(atoms)
+      removedIds = {cifDic['_atom_site.id'][i] for i in removeIdxs} if '_atom_site.id' in cifDic else set()
+      for key in [k for k in cifDic if k.startswith('_atom_site.')]:
+        if isinstance(cifDic[key], list) and len(cifDic[key]) == nAtoms:
+          cifDic[key] = [v for i, v in enumerate(cifDic[key]) if i not in removeIdxs]
+      if removedIds and '_atom_site_anisotrop.id' in cifDic:
+        keepAniso = [i for i, aId in enumerate(cifDic['_atom_site_anisotrop.id']) if aId not in removedIds]
+        for key in [k for k in cifDic if k.startswith('_atom_site_anisotrop.')]:
+          cifDic[key] = [cifDic[key][i] for i in keepAniso]
+
     io = MMCIFIO()
     io.set_dict(cifDic)
     io.save(outFile)

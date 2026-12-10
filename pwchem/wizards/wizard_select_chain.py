@@ -46,7 +46,7 @@ from pwchem.protocols import *
 
 from pwchem.viewers.viewers_sequences import SequenceAliView
 from pwchem.utils import RESIDUES1TO3, RESIDUES3TO1, groupResidueIndexes, runOpenBabel, natural_sort, \
-  parseAtomStruct, relabelAtomsPDB, getChainSegments, renameChains, defaultChainName
+  parseAtomStruct, relabelAtomsPDB, getChainSegments, getRenamedSegments, defaultChainName
 from pwchem.utils.utilsFasta import pairwiseAlign, calculateIdentity
 
 from pwchem.viewers.viewer_smallMols import SmallMoleculesViewer
@@ -613,14 +613,30 @@ SelectMultiChainWizard().addTarget(protocol=ProtDefineStructROIs,
 class SelectRenamedMultiChainWizard(SelectMultiChainWizard):
   _targets, _inputs, _outputs = [], {}, {}
 
-  @classmethod
-  def getInputFilename(cls, protocol, inputObj, structureHandler):
-    fileName = super().getInputFilename(protocol, inputObj, structureHandler)
-    if getattr(protocol, 'renameChains', None) is not None and protocol.renameChains.get():
-      ext = os.path.splitext(fileName)[1]
-      renamedFile = os.path.abspath(protocol.getProject().getTmpPath(f'renamedChains_{protocol.getObjId()}{ext}'))
-      fileName = renameChains(fileName, renamedFile, protocol.getRenameDic())
-    return fileName
+  def show(self, form, *params):
+    protocol = form.protocol
+    if getattr(protocol, 'renameChains', None) is None or not protocol.renameChains.get():
+      return super().show(form, *params)
+
+    inputParams, outputParam = self.getInputOutput(form)
+    inputObj = getattr(protocol, inputParams[0]).get()
+    try:
+      fileName = self.getInputFilename(protocol, inputObj, AtomicStructHandler())
+      segments = getRenamedSegments(fileName, protocol.getRenameDic())
+    except Exception as e:
+      print("ERROR: ", e)
+      return
+
+    segList = [String(json.dumps(seg)) for seg in segments]
+    provider = ListTreeProviderString(segList)
+    dlg = dialog.ListDialog(form.root, "Chains to keep", provider,
+                            "Select the chain(s) to keep. Original chain and new name (newChain) are shown")
+    if not dlg.values:
+      return
+
+    segDics = [json.loads(v.get()) for v in dlg.values]
+    form.setVar(outputParam[0], json.dumps({'segments': ', '.join([str(sD['segment']) for sD in segDics]),
+                                            'chains': ', '.join([sD['newChain'] for sD in segDics])}))
 
 SelectRenamedMultiChainWizard().addTarget(protocol=ProtChemPrepareReceptor,
                                           targets=['chain_name'],
