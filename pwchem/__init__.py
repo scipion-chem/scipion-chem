@@ -246,7 +246,7 @@ class Plugin(pwem.Plugin):
         installer = InstallHelper(DEAP_DIC['name'], packageHome=cls.getVar(DEAP_DIC['home']),
                                                             packageVersion=DEAP_DIC['version'])
         pythonPath = os.path.join(site.getsitepackages()[0], 'grape')
-        installer.addCommand(f'{cls.getCondaActivationCmd()}conda activate scipion3 && conda install conda-forge::deap -y')\
+        installer.addCommand('conda install conda-forge::deap -y')\
             .addCommand('git clone https://github.com/bdsul/grape.git') \
             .addCommand(f'mv grape {pythonPath}') \
             .addPackage(env, dependencies=['conda', 'git'], default=default)
