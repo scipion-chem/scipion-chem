@@ -68,6 +68,8 @@ class Plugin(pwem.Plugin):
         cls.addCocadaPackage(env)
         cls.addRNASeqPackage(env)
         cls.addCufflinksPackage(env)
+        cls.addArribaPackage(env)
+        cls.addPVACtoolsPackage(env)
 
     @classmethod
     def _defineVariables(cls):
@@ -83,6 +85,8 @@ class Plugin(pwem.Plugin):
         cls._defineEmVar(SCORCH2_DIC['home'], cls.getEnvName(SCORCH2_DIC))
         cls._defineEmVar(RNASEQ_DIC['home'], cls.getEnvName(RNASEQ_DIC))
         cls._defineEmVar(CUFFLINKS_DIC['home'], cls.getEnvName(CUFFLINKS_DIC))
+        cls._defineEmVar(ARRIBA_DIC['home'], cls.getEnvName(ARRIBA_DIC))
+        cls._defineEmVar(PVACTOOLS_DIC['home'], cls.getEnvName(PVACTOOLS_DIC))
         cls._defineEmVar(COCADA_DIC['home'], cls.getEnvName(COCADA_DIC))
 
         # Common enviroments
@@ -129,7 +133,7 @@ class Plugin(pwem.Plugin):
 
         # Installing package
         installer.addCommand(f'conda install -y conda-forge::networkx={NETWORKX_DIC["version"]} '
-                             f'conda-forge::python-louvain=0.16') \
+                             f'conda-forge::python-louvain=0.16 "numpy<2"') \
             .addPackage(env, dependencies=['conda'], default=default)
 
     @classmethod
@@ -384,6 +388,50 @@ class Plugin(pwem.Plugin):
             dependencies=['conda'],
             default=default
         )
+
+    @classmethod
+    def addArribaPackage(cls, env, default=True):
+        # Arriba cannot be solved together with the RNA-seq environment
+        # (zlib/openssl pins), so it has its own environment.
+        installer = InstallHelper(
+            ARRIBA_DIC['name'],
+            packageHome=cls.getVar(ARRIBA_DIC['home']),
+            packageVersion=ARRIBA_DIC['version']
+        )
+
+        installer.addCommand(
+            f'conda create -y -n {cls.getEnvName(ARRIBA_DIC)} '
+            f'-c conda-forge -c bioconda '
+            f'arriba={ARRIBA_DIC["version"]} samtools={SAMTOOLS_DIC["version"]}',
+            'ARRIBA_ENV_CREATED'
+        ).addPackage(
+            env,
+            dependencies=['conda'],
+            default=default
+        )
+
+    @classmethod
+    def addPVACtoolsPackage(cls, env, default=True):
+        # pVACtools brings TensorFlow/MHCflurry (~9 GB) and is kept apart from
+        # the RNA-seq tools. VEP itself runs in the RNA-seq environment with the
+        # Frameshift and Wildtype plugins installed by pvacseq.
+        installer = InstallHelper(
+            PVACTOOLS_DIC['name'],
+            packageHome=cls.getVar(PVACTOOLS_DIC['home']),
+            packageVersion=PVACTOOLS_DIC['version']
+        )
+
+        installer.addCommand(
+            f'conda create -y -n {cls.getEnvName(PVACTOOLS_DIC)} '
+            f'-c conda-forge -c bioconda '
+            f'pvactools={PVACTOOLS_DIC["version"]}',
+            'PVACTOOLS_ENV_CREATED'
+        ).addPackage(
+            env,
+            dependencies=['conda'],
+            default=default
+        )
+
     @classmethod
     def addCocadaPackage(cls, env, default=True):
         # Instantiating install helper

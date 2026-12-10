@@ -43,6 +43,7 @@ from pwchem.protocols.Sequences.protocol_import_genomes import ProtImportGenomes
 from pwchem.protocols.Sequences.protocol_gatk import ProtGATK
 from pwchem.protocols.Sequences.protocol_gatk_mutect2 import ProtGATKMutect2
 from pwchem.protocols.Sequences.protocol_import_vcf import ProtImportVCF
+from pwchem.protocols.Sequences.protocol_pvacseq import ProtPVACSeq
 from pwchem.utils.utilsRNA import getSetItemLabel
 from pwchem.utils.utilsSpecies import getCommonSpecies
 
@@ -144,6 +145,13 @@ class SelectItemFromSetWizard(VariableWizard):
 
 SelectItemFromSetWizard().addTarget(
     protocol=ProtRNASeqAlignment,
+    targets=['genomeIndex'],
+    inputs=['inputGenomes'],
+    outputs=['genomeIndex']
+)
+
+SelectItemFromSetWizard().addTarget(
+    protocol=ProtPVACSeq,
     targets=['genomeIndex'],
     inputs=['inputGenomes'],
     outputs=['genomeIndex']

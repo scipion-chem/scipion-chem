@@ -163,6 +163,24 @@ class ProtRNASeqAlignment(EMProtocol):
         Preflight validation checks tag syntax; STAR checks whether the
         requested tags are supported.
 
+    starChimeric : bool, default False
+        Enables chimeric alignment detection with the settings recommended
+        by Arriba (run_arriba.sh, v2.5.1)::
+
+            --chimSegmentMin 10 --chimOutType WithinBAM HardClip
+            --chimJunctionOverhangMin 10 --chimScoreDropMax 30
+            --chimScoreJunctionNonGTAG 0 --chimScoreSeparation 1
+            --chimSegmentReadGapMax 3 --chimMultimapNmax 50
+            --alignSJstitchMismatchNmax 5 -1 5 5 --peOverlapNbasesMin 10
+            --alignSplicedMateMapLminOverLmate 0.5
+
+        Chimeric segments are written as supplementary alignments of the
+        coordinate-sorted BAM, which is the input expected by the Arriba
+        gene fusion protocol. The maximum mapping loci value is kept as
+        selected; Arriba recommends 50. The last three options slightly
+        change the main alignments, so the option is disabled by default to
+        keep the reference workflow unchanged.
+
     ----------------------------
     HISAT2 alignment
     ----------------------------
@@ -338,6 +356,22 @@ class ProtRNASeqAlignment(EMProtocol):
     STAR_UNMAPPED_READS = ['None', 'Fastx']
     STAR_UNMAPPED_BAM = ['None', 'Within', 'Within KeepPairs']
 
+    # Chimeric settings recommended by Arriba (run_arriba.sh, v2.5.1). Chimeric
+    # alignments are written as supplementary records of the main BAM.
+    STAR_CHIMERIC_OPTIONS = [
+        ('chimSegmentMin', '10'),
+        ('chimOutType', 'WithinBAM HardClip'),
+        ('chimJunctionOverhangMin', '10'),
+        ('chimScoreDropMax', '30'),
+        ('chimScoreJunctionNonGTAG', '0'),
+        ('chimScoreSeparation', '1'),
+        ('chimSegmentReadGapMax', '3'),
+        ('chimMultimapNmax', '50'),
+        ('alignSJstitchMismatchNmax', '5 -1 5 5'),
+        ('peOverlapNbasesMin', '10'),
+        ('alignSplicedMateMapLminOverLmate', '0.5')
+    ]
+
     _label = 'RNA-seq alignment'
 
     # -------------------------------------------------------
@@ -440,6 +474,20 @@ class ProtRNASeqAlignment(EMProtocol):
             condition=self.ALIGNER_CONDITION % self.ALIGN_STAR,
             help='--outSAMattributes: space-separated SAM tags, such as '
                  'NH HI NM MD AS, or a STAR preset: None, Standard or All.'
+        )
+
+        form.addParam(
+            'starChimeric', BooleanParam, default=False,
+            label='STAR chimeric detection (fusions): ',
+            condition=self.ALIGNER_CONDITION % self.ALIGN_STAR,
+            help='Report chimeric alignments inside the BAM with the settings '
+                 'recommended by Arriba (--chimSegmentMin 10 --chimOutType WithinBAM '
+                 'HardClip --chimMultimapNmax 50 ...), as required by the Arriba gene '
+                 'fusion protocol. Chimeric segments are stored as supplementary '
+                 'alignments, so the BAM remains usable by Picard, GATK and Mutect2. '
+                 'Besides the chim* options, --alignSJstitchMismatchNmax 5 -1 5 5, '
+                 '--peOverlapNbasesMin 10 and --alignSplicedMateMapLminOverLmate 0.5 '
+                 'are added, which slightly change the main alignments.'
         )
 
         form.addParam(
@@ -848,6 +896,8 @@ class ProtRNASeqAlignment(EMProtocol):
             ('outSAMunmapped', self.STAR_UNMAPPED_BAM[self.starOutSAMunmapped.get()]),
             ('outSAMattributes', self.starOutSAMattributes.get() or '')
         ]
+        if self.starChimeric.get():
+            options.extend(self.STAR_CHIMERIC_OPTIONS)
         args = []
         for name, value in options:
             values = ' '.join(shlex.quote(token) for token in value.split())

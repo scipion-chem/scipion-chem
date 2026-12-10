@@ -25,7 +25,7 @@
 # **************************************************************************
 
 """Viewers for the variant branch of the RNA-seq workflow: Mutect2 calls,
-VCF comparisons, VEP annotations and mutant peptide candidates."""
+VCF comparisons, VEP annotations, mutant peptide candidates and Arriba fusions."""
 
 import csv
 import gzip
@@ -39,7 +39,8 @@ from pyworkflow.protocol.params import LabelParam
 from pyworkflow.viewer import DESKTOP_TKINTER, ProtocolViewer
 from pwem.viewers import EmPlotter, TableView
 
-from pwchem.protocols import ProtGATKMutect2, ProtBCFToolsIsec, ProtVEP, ProtVEPToAminoacids
+from pwchem.protocols import (ProtGATKMutect2, ProtBCFToolsIsec, ProtVEP, ProtVEPToAminoacids, ProtArriba,
+                              ProtPVACSeq)
 from pwchem.utils.utilsRNA import iterVepRows
 
 MAX_TABLE_ROWS = 5000
@@ -658,4 +659,160 @@ class VEPToAminoacidsViewer(ProtocolViewer):
             len(values), zero), 'log2({} + 1)'.format(self._output().getExpressionColumn() or 'FPKM'),
             'Peptides')
         ax.hist([math.log2(value + 1) for value in values], bins=40, color='#5b8db8')
+        return [plot]
+
+
+# -------------------------------------------------------
+# Arriba gene fusions
+# -------------------------------------------------------
+
+FUSION_COLUMNS = ['fusion_id', 'gene1', 'gene2', 'type', 'confidence', 'reading_frame', 'breakpoint1',
+                  'breakpoint2', 'site1', 'site2', 'split_reads1', 'split_reads2', 'discordant_mates',
+                  'coverage1', 'coverage2', 'tags', 'retained_protein_domains', 'peptide_sequence']
+
+
+class ArribaViewer(ProtocolViewer):
+    """Fusion events by type, confidence and reading frame, the fusion table,
+    the discarded candidates by filter and the junction peptides."""
+
+    _label = 'Arriba fusion results'
+    _targets = [ProtArriba]
+    _environments = [DESKTOP_TKINTER]
+
+    def _defineParams(self, form):
+        form.addSection(label='Gene fusions')
+        if getattr(self.protocol, 'outputFusions', None) is None:
+            return
+        form.addParam('summary', LabelParam, label='Show summary')
+        form.addParam('profile', LabelParam, label='Show fusions by type, confidence and reading frame')
+        form.addParam('fusions', LabelParam, label='Open fusions passing filters')
+        form.addParam('filters', LabelParam, label='Show discarded candidates by filter',
+                      help='Number of discarded candidates removed by each Arriba filter.')
+        form.addParam('peptides', LabelParam, label='Open junction peptides')
+        form.addParam('rejected', LabelParam, label='Show fusions without peptide by reason')
+
+    def _getVisualizeDict(self):
+        return {'summary': self._summary, 'profile': self._profile, 'fusions': self._fusions,
+                'filters': self._filters, 'peptides': self._peptides, 'rejected': self._rejected}
+
+    def _output(self):
+        return self.protocol.outputFusions
+
+    def _readFusions(self, path=None):
+        return self.protocol.readFusions(path or self._output().getFileName())
+
+    def _summary(self, paramName=None):
+        rows = [(line,) for line in self.protocol._summary()]
+        TableView(headerList=['Arriba fusions'], dataList=rows, title='Arriba summary',
+                  height=max(3, len(rows)), width=1000)
+        return []
+
+    def _profile(self, paramName=None):
+        try:
+            fusions = self._readFusions()
+        except (OSError, RuntimeError) as error:
+            return [self.errorMessage(str(error), 'Fusions')]
+        if not fusions:
+            return [self.infoMessage('No fusion passed the Arriba filters.', 'Fusions')]
+        types = Counter(part for row in fusions for part in row['type'].split('/'))
+        confidence = [(name, sum(1 for row in fusions if row['confidence'] == name))
+                      for name in self.protocol.CONFIDENCES]
+        frames = Counter(row['reading_frame'] for row in fusions)
+        plot = EmPlotter(x=1, y=3, windowTitle='Arriba fusions', figsize=(16, 5))
+        plotCounts(plot.createSubPlot('Type', 'Fusions', ''), types, 'Event type', 'Fusions')
+        plotCounts(plot.createSubPlot('Confidence', 'Fusions', ''), confidence, 'Confidence', 'Fusions')
+        plotCounts(plot.createSubPlot('Reading frame', 'Fusions', ''), frames, 'Reading frame', 'Fusions')
+        return [plot]
+
+    def _fusions(self, paramName=None):
+        try:
+            fusions = self._readFusions()
+        except (OSError, RuntimeError) as error:
+            return [self.errorMessage(str(error), 'Fusions')]
+        showSearchableTable(self.getTkRoot(), 'Arriba fusions', FUSION_COLUMNS,
+                            [[row.get(column, '') for column in FUSION_COLUMNS] for row in fusions])
+        return []
+
+    def _filters(self, paramName=None):
+        try:
+            discarded = self._readFusions(self._output().getDiscardedFile())
+        except (OSError, RuntimeError) as error:
+            return [self.errorMessage(str(error), 'Filters')]
+        filters = Counter(re.sub(r'\(.*\)$', '', name) for row in discarded
+                          for name in row['filters'].split(',') if name and name != '.')
+        if not filters:
+            return [self.infoMessage('No discarded candidates.', 'Filters')]
+        plot = EmPlotter(windowTitle='Discarded candidates by filter', figsize=(9, 7))
+        plotCounts(plot.createSubPlot('Filters', 'Candidates', ''), filters,
+                   'Candidates removed by each filter ({:,} discarded)'.format(len(discarded)), 'Candidates')
+        return [plot]
+
+    def _peptides(self, paramName=None):
+        try:
+            with open(self._output().getPeptidesFile(), newline='') as handle:
+                reader = csv.reader(handle)
+                header = next(reader, [])
+                rows = list(reader)
+        except OSError as error:
+            return [self.errorMessage(str(error), 'Junction peptides')]
+        showSearchableTable(self.getTkRoot(), 'Fusion junction peptides', header, rows)
+        return []
+
+    def _rejected(self, paramName=None):
+        try:
+            with open(self._output().getRejectedFile(), newline='') as handle:
+                reasons = Counter(row['reason'] for row in csv.DictReader(handle, delimiter='\t'))
+        except (OSError, KeyError) as error:
+            return [self.errorMessage(str(error), 'Rejected fusions')]
+        if not reasons:
+            return [self.infoMessage('Every fusion produced a peptide.', 'Rejected fusions')]
+        reasons['unique peptides generated'] = self._output().getNumPeptides()
+        plot = EmPlotter(windowTitle='Fusions by peptide outcome', figsize=(9, 5))
+        plotCounts(plot.createSubPlot('Outcome', 'Fusions', ''), reasons, 'Fusions by peptide outcome', 'Fusions')
+        return [plot]
+
+
+# -------------------------------------------------------
+# pVACseq mutant peptides
+# -------------------------------------------------------
+
+class PVACSeqViewer(VEPToAminoacidsViewer):
+    """Mutant peptides of every protein-altering mutation (and Arriba fusions):
+    candidates, all effects, peptides by mutation type and expression."""
+
+    _label = 'pVACseq mutant peptides'
+    _targets = [ProtPVACSeq]
+
+    def _defineParams(self, form):
+        form.addSection(label='Mutant peptides')
+        if getattr(self.protocol, 'outputMutations', None) is None:
+            return
+        form.addParam('summary', LabelParam, label='Show summary')
+        form.addParam('candidates', LabelParam, label='Open peptide candidates (candidates.csv)')
+        form.addParam('mutations', LabelParam, label='Open all peptide effects')
+        form.addParam('types', LabelParam, label='Show unique peptides by mutation type')
+        if self.protocol.inputExpression.get() is not None:
+            form.addParam('expression', LabelParam, label='Show expression of candidate genes')
+
+    def _getVisualizeDict(self):
+        return {'summary': self._summary, 'candidates': self._candidates, 'mutations': self._mutations,
+                'types': self._types, 'expression': self._expression}
+
+    def _summary(self, paramName=None):
+        rows = [(line,) for line in self.protocol._summary()]
+        TableView(headerList=['pVACseq'], dataList=rows, title='pVACseq summary',
+                  height=max(3, len(rows)), width=1000)
+        return []
+
+    def _types(self, paramName=None):
+        try:
+            header, rows = self._read(self._output().getFileName(), ',')
+            column = header.index('variant_type')
+        except (OSError, ValueError) as error:
+            return [self.errorMessage(str(error), 'Mutation types')]
+        if not rows:
+            return [self.infoMessage('No mutant peptides.', 'Mutation types')]
+        plot = EmPlotter(windowTitle='Peptides by mutation type', figsize=(9, 5))
+        plotCounts(plot.createSubPlot('Types', 'Unique peptides', ''), Counter(row[column] for row in rows),
+                   'Unique mutant peptides by mutation type', 'Unique peptides')
         return [plot]

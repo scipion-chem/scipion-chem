@@ -2596,12 +2596,11 @@ class AlignmentFile(data.EMFile):
 
   def __str__(self):
     sample = self.getSampleName() or 'unnamed'
-    return '{} ({}, {}, {:.2f}% mapped)'.format(
-      self.getClassName(),
-      sample,
-      self.getFormat(),
-      self.getMappingRate()
-    )
+    mappingRate = self.getMappingRate()
+    details = [sample, self.getFormat()]
+    if mappingRate is not None:
+      details.append('{:.2f}% mapped'.format(mappingRate))
+    return '{} ({})'.format(self.getClassName(), ', '.join(str(d) for d in details if d))
 
   def getObjLabel(self):
     if self.hasSampleName():
@@ -3027,6 +3026,79 @@ class MutationReport(data.EMFile):
     def getFiles(self):
         return [path for path in (self.getFileName(), self.getPeptidesFile(),
                                  self.getRejectedFile(), self.getProteinFasta(), self.getMutationsFile()) if path]
+
+
+class FusionReport(data.EMFile):
+    """Gene fusions and other transcript rearrangements called by Arriba.
+
+    The main file is the Arriba fusions.tsv (fusions passing all filters).
+    Related files keep the discarded candidates, the fusion junction
+    peptides (CSV and FASTA, one row per unique peptide), the fusions
+    without a usable peptide with the reason, and the fusions as a VCF.
+    """
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._discardedFile = pwobj.String(kwargs.get('discardedFile'))
+        self._peptidesFile = pwobj.String(kwargs.get('peptidesFile'))
+        self._peptidesFasta = pwobj.String(kwargs.get('peptidesFasta'))
+        self._rejectedFile = pwobj.String(kwargs.get('rejectedFile'))
+        self._vcfFile = pwobj.String(kwargs.get('vcfFile'))
+        self._sampleName = pwobj.String(kwargs.get('sampleName'))
+        self._scientificName = pwobj.String(kwargs.get('scientificName'))
+        self._assembly = pwobj.String(kwargs.get('assembly'))
+        self._referenceFasta = pwobj.String(kwargs.get('referenceFasta'))
+        self._peptideLength = pwobj.Integer(kwargs.get('peptideLength', 25))
+        self._minConfidence = pwobj.String(kwargs.get('minConfidence'))
+        self._numFusions = pwobj.Integer(kwargs.get('numFusions', 0))
+        self._numPeptides = pwobj.Integer(kwargs.get('numPeptides', 0))
+
+    def getDiscardedFile(self):
+        return self._discardedFile.get()
+
+    def getPeptidesFile(self):
+        return self._peptidesFile.get()
+
+    def getPeptidesFasta(self):
+        return self._peptidesFasta.get()
+
+    def getRejectedFile(self):
+        return self._rejectedFile.get()
+
+    def getVcfFile(self):
+        return self._vcfFile.get()
+
+    def getSampleName(self):
+        return self._sampleName.get()
+
+    def getScientificName(self):
+        return self._scientificName.get()
+
+    def getAssembly(self):
+        return self._assembly.get()
+
+    def getReferenceFasta(self):
+        return self._referenceFasta.get()
+
+    def getPeptideLength(self):
+        return self._peptideLength.get()
+
+    def getMinConfidence(self):
+        return self._minConfidence.get()
+
+    def getNumFusions(self):
+        return self._numFusions.get()
+
+    def getNumPeptides(self):
+        return self._numPeptides.get()
+
+    def getFiles(self):
+        return [path for path in (self.getFileName(), self.getDiscardedFile(), self.getPeptidesFile(),
+                                 self.getPeptidesFasta(), self.getRejectedFile(), self.getVcfFile()) if path]
+
+    def __str__(self):
+        return '{} ({} fusions, {} peptides)'.format(
+            self.getClassName(), self.getNumFusions(), self.getNumPeptides())
 
 
 class VCFFile(data.EMFile):

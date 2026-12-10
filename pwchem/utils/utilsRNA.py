@@ -37,7 +37,7 @@ import zlib
 from itertools import islice, zip_longest
 
 from pwchem import Plugin
-from pwchem.constants import CUFFLINKS_DIC, RNASEQ_DIC
+from pwchem.constants import ARRIBA_DIC, CUFFLINKS_DIC, PVACTOOLS_DIC, RNASEQ_DIC
 from pwchem.utils import assertHandle
 
 
@@ -448,9 +448,21 @@ class GATKPreparationMixin:
 
     def runTool(self, program, arguments):
         command = ' '.join(self.quote(value) for value in arguments)
-        environment = CUFFLINKS_DIC if program in ('cufflinks', 'cuffdiff') else RNASEQ_DIC
+        environment = self.getToolEnvironment(program)
         Plugin.runCondaCommand(self, command, environment, program)
         self.appendCommand('{} {}'.format(program, command))
+
+    @staticmethod
+    def getToolEnvironment(program):
+        """Conda environment providing a program: Cufflinks, Arriba and pVACtools
+        cannot be solved together with the RNA-seq tools and have their own."""
+        if program in ('cufflinks', 'cuffdiff'):
+            return CUFFLINKS_DIC
+        if program == 'arriba' or program.endswith('fusions_to_vcf.sh'):
+            return ARRIBA_DIC
+        if program in ('pvacseq', 'pvacfuse'):
+            return PVACTOOLS_DIC
+        return RNASEQ_DIC
 
     def appendCommand(self, command):
         with open(self._getCommandFile(), 'a') as outputFile:
