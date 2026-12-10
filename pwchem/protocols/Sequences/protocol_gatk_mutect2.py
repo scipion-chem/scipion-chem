@@ -71,7 +71,8 @@ class ProtGATKMutect2(GATKPreparationMixin, EMProtocol):
         sample are supported; their IDs must be unique within each BAM.
 
         ``normalSample`` is optional: when empty, the single normal SM name is
-        detected automatically. An explicit value must match the header exactly.
+        detected automatically. An explicit value must match the header SM name
+        (case is ignored); the name from the header is always passed to Mutect2.
 
         Both alignments must refer to the same reference FASTA file, allowing
         symbolic links and hard links. The two BAMs must be different files;
@@ -353,7 +354,8 @@ class ProtGATKMutect2(GATKPreparationMixin, EMProtocol):
             'normalSample', StringParam, default='', allowsNull=True,
             condition='useNormal', label='Normal sample name:',
             help='Optional SM name from the normal BAM header. Leave empty to detect '
-                 'its single sample automatically. An explicit value must match exactly.'
+                 'its single sample automatically. An explicit value must match the BAM SM '
+                 'name, ignoring case.'
         )
 
         group = form.addGroup('Optional resources')
@@ -471,7 +473,7 @@ class ProtGATKMutect2(GATKPreparationMixin, EMProtocol):
             raise RuntimeError('Normal BAM must contain exactly one SM sample.')
         normalSample = next(iter(normalSamples))
         requested = (self.normalSample.get() or '').strip()
-        if requested and requested != normalSample:
+        if requested and requested.lower() != normalSample.lower():
             raise RuntimeError('Normal sample {} does not match BAM SM {}.'.format(requested, normalSample))
         if normalSample == tumorSample:
             raise RuntimeError('Tumor and normal BAMs must have distinct SM sample names.')
