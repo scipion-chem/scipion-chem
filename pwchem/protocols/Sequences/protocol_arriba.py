@@ -383,8 +383,8 @@ class ProtArriba(GATKPreparationMixin, EMProtocol):
             for line in handle:
                 if not line.startswith('@PG\t'):
                     continue
-                tags = {key: value for key, value in
-                        (field.split(':', 1) for field in line.rstrip('\r\n').split('\t')[1:] if ':' in field)}
+                tags = {key: value for key, _, value in
+                        (field.partition(':') for field in line.rstrip('\r\n').split('\t')[1:] if ':' in field)}
                 programs.append(' '.join((tags.get('ID', ''), tags.get('PN', ''), tags.get('CL', ''))))
                 if tags.get('ID', '').startswith('STAR') or tags.get('PN') == 'STAR':
                     starCommands.append(tags.get('CL', ''))
