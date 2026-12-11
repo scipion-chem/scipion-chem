@@ -127,7 +127,7 @@ class Plugin(pwem.Plugin):
 
         # Installing package
         installer.addCommand(f'conda install -y conda-forge::networkx={NETWORKX_DIC["version"]} '
-                             f'conda-forge::python-louvain=0.16') \
+                             f'conda-forge::python-louvain=0.16 "numpy<2"') \
             .addPackage(env, dependencies=['conda'], default=default)
 
     @classmethod
@@ -237,7 +237,7 @@ class Plugin(pwem.Plugin):
 
         installer.getCondaEnvCommand().addCondaPackages(['mdtraj', 'matplotlib', 'acpype'], channel='conda-forge') \
             .addCondaPackages(['prolif', 'ipython'], channel='conda-forge', targetName='PROLIF_INSTALLED') \
-            .addCondaPackages(['scipy', 'scikit-learn', 'numba', 'progressbar2', 'prettytable'],
+            .addCondaPackages(['scipy', 'scikit-learn=1.7', 'numba', 'progressbar2', 'prettytable'],
                               channel='conda-forge', targetName='TTCLUST_INSTALLED') \
             .addPackage(env, dependencies=['conda'], default=default)
 
