@@ -724,8 +724,9 @@ Use Cases
         for i, outPock in enumerate(self.consensusPockets):
             newPock = outPock.clone()
             newPock.setObjId(i + 1)
-            if newPock.getVolume() is None:
-                newPock.setVolume(newPock.getPocketVolume())
+            if newPock.getVolume() is None or newPock.getVolume().get() is None:
+                volume = newPock.getPocketVolume()
+                newPock.setVolume(volume)
             outPockets.append(newPock)
 
         if outPockets.getSize() > 0:
