@@ -167,6 +167,15 @@ def readCsvRows(csvFile):
 def absPath(path):
   return os.path.abspath(os.path.expanduser(path)) if path else None
 
+def uniqueName(name, used):
+  '''The name itself the first time it is seen, then name_1, name_2... Registers the result in used'''
+  newName, n = name, 0
+  while newName in used:
+    n += 1
+    newName = f'{name}_{n}'
+  used.add(newName)
+  return newName
+
 def isNumber(value):
   try:
     float(value)
@@ -648,54 +657,61 @@ class ProtChemImportSmallMolecules(ProtChemImportMoleculesLibrary):
     except OSError:
       return []
 
-  def getCsvPlan(self):
-    '''([{name, smiles, file, protein, attrs}], errors): what to import from each row of the csv. A cell is a
-    structure file or else a SMILES depending on its extension. Repeated names get a suffix: name, name_1...'''
-    header, rows = readCsvRows(self.csvFile.get())
-    protSource = self.protSource.get()
-    molCol = self.molColumn.get().strip() or ('smallMoleculeFile' if protSource == NO_PROT else 'poseFile')
-    nameCol, protCol = self.nameColumn.get().strip() or 'molName', self.protColumn.get().strip()
+  def getCsvCols(self):
+    '''(molecule, name, protein, attributes) columns of the csv to read'''
+    molCol = self.molColumn.get().strip() or ('smallMoleculeFile' if self.protSource.get() == NO_PROT else 'poseFile')
     attrCols = [c.strip() for c in self.attrColumns.get().split(',') if c.strip()] if self.importAttrs.get() else []
+    return molCol, self.nameColumn.get().strip() or 'molName', self.protColumn.get().strip(), attrCols
 
+  def getColumnErrors(self, header, molCol, nameCol, protCol, attrCols):
+    '''Errors of the chosen columns and of the single protein, which leave the csv unreadable'''
     wanted = [molCol] + attrCols
-    if protSource == PROT_COLUMN:
+    if self.protSource.get() == PROT_COLUMN:
       wanted.append(protCol)
     if nameCol != 'molName':
       wanted.append(nameCol)
+
     errors = [f'Column "{c}" not found in the csv. Columns found: {", ".join(header)}' for c in wanted
               if c not in header]
     if self.importAttrs.get() and not attrCols:
       errors.append('Select the columns to import as attributes, or deactivate the option')
-    if protSource == ONE_PROT and not os.path.isfile(absPath(self.protFile.get()) or ''):
+    if self.protSource.get() == ONE_PROT and not os.path.isfile(absPath(self.protFile.get()) or ''):
       errors.append(f'Protein file not found: {self.protFile.get()}')
+    return errors
+
+  def getRowErrors(self, i, value, isFile, protein, molCol, protCol):
+    '''Errors of one row of the csv: its molecule cell and the files it points at'''
+    protSource, errors = self.protSource.get(), []
+    if protSource != NO_PROT and not isFile:
+      errors.append(f'Row {i}: "{value}" is not a structure file, and molecules with an associated protein are '
+                    f'docked poses, which need coordinates')
+    if not value:
+      errors.append(f'Row {i}: empty "{molCol}" cell')
+    if protSource == PROT_COLUMN and not protein:
+      errors.append(f'Row {i}: empty "{protCol}" cell')
+
+    return errors + [f'Row {i}: file not found: {path}' for path in (value if isFile else None, protein)
+                     if path and not os.path.isfile(absPath(path))]
+
+  def getCsvPlan(self):
+    '''([{name, smiles, file, protein, attrs}], errors): what to import from each row of the csv. A cell is a
+    structure file or else a SMILES depending on its extension. Repeated names get a suffix: name, name_1...'''
+    header, rows = readCsvRows(self.csvFile.get())
+    molCol, nameCol, protCol, attrCols = self.getCsvCols()
+    errors = self.getColumnErrors(header, molCol, nameCol, protCol, attrCols)
     if errors:
       return [], errors
 
-    plan, used = [], set()
+    protSource, plan, used = self.protSource.get(), [], set()
     for i, row in enumerate(rows, 1):
       value = row[molCol]
       isFile = os.path.splitext(value)[1][1:].lower() in self.supportedExt
       protein = {ONE_PROT: self.protFile.get(), PROT_COLUMN: row.get(protCol)}.get(protSource)
-
-      if protSource != NO_PROT and not isFile:
-        errors.append(f'Row {i}: "{value}" is not a structure file, and molecules with an associated protein are '
-                      f'docked poses, which need coordinates')
-      if not value:
-        errors.append(f'Row {i}: empty "{molCol}" cell')
-      if protSource == PROT_COLUMN and not protein:
-        errors.append(f'Row {i}: empty "{protCol}" cell')
-      errors += [f'Row {i}: file not found: {path}' for path in (value if isFile else None, protein)
-                 if path and not os.path.isfile(absPath(path))]
+      errors += self.getRowErrors(i, value, isFile, protein, molCol, protCol)
 
       base = os.path.splitext(os.path.basename(value))[0] if isFile else f'{getBaseName(self.csvFile.get())}_{i}'
-      name = re.sub(r'[\s/]+', '_', row.get(nameCol, '')) or base
-      newName, n = name, 0
-      while newName in used:
-        n += 1
-        newName = f'{name}_{n}'
-      used.add(newName)
-
-      plan.append({'name': newName, 'smiles': None if isFile else value, 'file': absPath(value if isFile else None),
+      name = uniqueName(re.sub(r'[\s/]+', '_', row.get(nameCol, '')) or base, used)
+      plan.append({'name': name, 'smiles': None if isFile else value, 'file': absPath(value if isFile else None),
                    'protein': absPath(protein), 'attrs': {c: row[c] for c in attrCols}})
     return plan, errors
 
@@ -733,12 +749,26 @@ class ProtChemImportSmallMolecules(ProtChemImportMoleculesLibrary):
       performBatchThreading(self.formatMolecule, staged, max(self.numberOfThreads.get() - 1, 1),
                             cloneItem=False, **kwargs)
 
+  def getCsvAttrTypes(self, plan):
+    '''{imported column: whether every value it has is a number, so that it is stored as a number}'''
+    columns = plan[0]['attrs'] if plan else []
+    return {c: all(isNumber(e['attrs'][c]) for e in plan if e['attrs'][c]) for c in columns}
+
+  @staticmethod
+  def setCsvAttributes(mol, attrs, numeric):
+    '''Store the values of the imported columns in a molecule, as numbers for the numeric ones'''
+    for col, value in attrs.items():
+      attr = pwobj.Float() if numeric[col] else pwobj.String()
+      attr.set(float(value) if value and numeric[col] else value or None)
+      setattr(mol, re.sub(r'\W+', '_', col), attr)
+    return mol
+
   def createCsvOutput(self):
     plan, _ = self.getCsvPlan()
     docked, protSource, proteins = self.protSource.get() != NO_PROT, self.protSource.get(), self.getCsvProteins(plan)
     outFiles = {os.path.splitext(f)[0]: self._getExtraPath(f) for f in os.listdir(self._getExtraPath())
                 if os.path.isfile(self._getExtraPath(f))}
-    numeric = {c: all(isNumber(e['attrs'][c]) for e in plan if e['attrs'][c]) for c in (plan[0]['attrs'] if plan else [])}
+    numeric = self.getCsvAttrTypes(plan)
 
     outputSmallMolecules = SetOfSmallMolecules().create(outputPath=self._getPath(), suffix='SmallMols')
     for entry in plan:
@@ -746,16 +776,13 @@ class ProtChemImportSmallMolecules(ProtChemImportMoleculesLibrary):
         print(f'Molecule {entry["name"]} could not be created, it is skipped')
         continue
 
-      smallMolecule = SmallMolecule(smallMolFilename=outFiles[entry['name']], molName=entry['name'])
+      molFile = outFiles[entry['name']]
+      smallMolecule = SmallMolecule(smallMolFilename=molFile, molName=entry['name'])
       if docked:
-        smallMolecule.setPoseFile(outFiles[entry['name']])
+        smallMolecule.setPoseFile(molFile)
       if protSource == PROT_COLUMN:
         smallMolecule.setProteinFile(os.path.relpath(proteins[entry['protein']]))
-      for col, value in entry['attrs'].items():
-        attr = pwobj.Float() if numeric[col] else pwobj.String()
-        attr.set(float(value) if value and numeric[col] else value or None)
-        setattr(smallMolecule, re.sub(r'\W+', '_', col), attr)
-      outputSmallMolecules.append(smallMolecule)
+      outputSmallMolecules.append(self.setCsvAttributes(smallMolecule, entry['attrs'], numeric))
 
     if docked and plan:
       outputSmallMolecules.setDocked()
