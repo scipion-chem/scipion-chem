@@ -141,7 +141,8 @@ class Plugin(pwem.Plugin):
         # Installing package
         rdkitEnvName = cls.getEnvName(RDKIT_DIC)
         installer.addCommand(f'conda create -c conda-forge --name {rdkitEnvName} '
-                             f'{RDKIT_DIC["name"]}={RDKIT_DIC["version"]} oddt=0.7 python=3.10 spyrmsd -y', 'RDKIT_ENV_CREATED')\
+                             f'{RDKIT_DIC["name"]}={RDKIT_DIC["version"]} oddt=0.7 python=3.10 spyrmsd -y', 'RDKIT_ENV_CREATED') \
+            .addCommand(f'{cls.getEnvActivationCommand(RDKIT_DIC)} && pip install gemmi', 'GEMMI_INSTALLED') \
             .addCommand(f'{cls.getEnvActivationCommand(RDKIT_DIC) } && conda install conda-forge::scikit-learn-extra '
                         f'"setuptools<70" -y', 'SKLEARN_INSTALLED')\
             .addCommand('mkdir -p oddtModels', 'ODTMODELS_CREATED')\
