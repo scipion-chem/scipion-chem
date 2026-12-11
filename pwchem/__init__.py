@@ -236,7 +236,7 @@ class Plugin(pwem.Plugin):
 
         installer.getCondaEnvCommand().addCondaPackages(['mdtraj', 'matplotlib', 'acpype'], channel='conda-forge') \
             .addCondaPackages(['prolif', 'ipython'], channel='conda-forge', targetName='PROLIF_INSTALLED') \
-            .addCondaPackages(['scipy', 'scikit-learn', 'numba', 'progressbar2', 'prettytable'],
+            .addCondaPackages(['scipy', 'scikit-learn=1.7', 'numba', 'progressbar2', 'prettytable'],
                               channel='conda-forge', targetName='TTCLUST_INSTALLED') \
             .addPackage(env, dependencies=['conda'], default=default)
 
