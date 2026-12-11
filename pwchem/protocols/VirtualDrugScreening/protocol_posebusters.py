@@ -191,7 +191,8 @@ Notes
                         help='Minimum number of tests passed to keep each molecule.')
         fGroup.addParam('outputFailed', params.BooleanParam, label='Create a set with the discarded molecules: ',
                         default=False,
-                        help='Create an extra set with the poses that do not pass PoseBusters.')
+                        help='Create an extra set with the poses that do not pass PoseBusters. Only these molecules '
+                             'carry the result of each test as a column, to see which of them they failed.')
         fGroup.addParam('doSpecific', params.BooleanParam, label='Check only specific tests: ', default='',
                         expertLevel=params.LEVEL_ADVANCED,
                         help='Check only a subset of specific tests on filtering')
@@ -264,14 +265,11 @@ Notes
             newMol.PoseBusters_file = String(resultsFile)
 
             resDic = resTestsDic.get(getBaseName(mol.getPoseFile()))
-            if resDic is not None:
-                for testName, testVal in resDic.items():
-                    newMol.__setattr__(testName, Boolean(testVal.upper() == 'TRUE'))
-
             if resDic is not None and self.checkPassedTests(resDic) >= self.testsPassed.get():
                 newMols.append(newMol)
             elif failedMols is not None:
-                failedMols.append(newMol)
+                # Only the discarded molecules carry the result of each test, which tells which ones they failed
+                failedMols.append(self.addTestColumns(newMol, resDic) if resDic is not None else newMol)
 
         self._defineOutputs(outputSmallMolecules=newMols)
         if failedMols is not None:
@@ -434,6 +432,13 @@ Notes
             tests = self.getDefTests()
         return tests.split('\n')
     
+    @staticmethod
+    def addTestColumns(mol, resDic):
+        '''Result of each of the tests as a column of the molecule'''
+        for testName, testVal in resDic.items():
+            mol.__setattr__(testName, Boolean(testVal.upper() == 'TRUE'))
+        return mol
+
     def checkPassedTests(self, resDic):
         n = 0
         for testName, testValue in resDic.items():
