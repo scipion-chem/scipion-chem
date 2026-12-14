@@ -32,6 +32,8 @@ This protocol is used to calculate the SASA of an AtomStruct
 """
 import os, json
 from Bio.PDB import PDBParser
+from Bio.SeqUtils import seq1
+from pyworkflow.object import Float
 
 from pyworkflow.utils import Message
 from pyworkflow.protocol import params
@@ -39,7 +41,7 @@ from pwem.convert.atom_struct import toCIF, AtomicStructHandler, addScipionAttri
 from pwem.protocols import EMProtocol
 from pwem.objects import AtomStruct
 
-from pwchem.objects import SequenceChem, SetOfStructROIs, StructROI
+from pwchem.objects import SequenceChem, SetOfStructROIs, StructROI, SetOfSequenceROIs, SequenceROI, Sequence
 from pwchem.utils import *
 from pwchem.constants import MGL_DIC
 
@@ -102,6 +104,12 @@ class ProtCalculateSASA(EMProtocol):
         by its maximum possible SASA (Tien et al. 2013), so it may differ slightly from the
         side-chain relative accessibility reported by other tools.
 
+    outputSeqROIs (optional):
+        SetOfSequenceROIs of the selected chain with one ROI per consecutive stretch of exposed
+        residues (positions in the chain sequence), so it can be operated with other sequence ROIs
+        (e.g. antibody CDRs) in "Operate sequence ROIs". Requires a single chain (the selected one,
+        or the only chain of the structure).
+
     Use Cases
     ---------
     - Identification of solvent-exposed residues
@@ -114,7 +122,8 @@ class ProtCalculateSASA(EMProtocol):
     _ATTRNAME = 'SASA'
     _OUTNAME = 'outputAtomStruct'
     _ROINAME = 'outputStructROIs'
-    _possibleOutputs = {_OUTNAME: AtomStruct, _ROINAME: SetOfStructROIs}
+    _SEQROINAME = 'outputSeqROIs'
+    _possibleOutputs = {_OUTNAME: AtomStruct, _ROINAME: SetOfStructROIs, _SEQROINAME: SetOfSequenceROIs}
 
     # -------------------------- DEFINE param functions ----------------------
     def _defineParams(self, form):
@@ -213,6 +222,35 @@ class ProtCalculateSASA(EMProtocol):
         outROIs.buildPDBhetatmFile()
         self._defineOutputs(**{self._ROINAME: outROIs})
         self._defineSourceRelation(self.inputAtomStruct, outROIs)
+        self.defineExposedSeqROIs(inFile, exposedSet)
+
+    def defineExposedSeqROIs(self, inFile, exposedSet):
+        chain = self.getSeqROIChain(inFile)
+        if not chain:
+            self.warning('Sequence ROIs were not generated: select a single structure chain to define them')
+            return
+
+        residues = list(PDBParser(QUIET=True).get_structure('inpdb', inFile)[0][chain].get_residues())
+        seqStr = ''.join(seq1(res.get_resname()) for res in residues)
+        relDic = self.getRelSASADic()
+        positions = [i + 1 for i, res in enumerate(residues) if '{}:{}'.format(chain, res.get_id()[1]) in exposedSet]
+        if not positions:
+            return
+
+        seqName = '{}_{}'.format(getBaseName(self.inputAtomStruct.get().getFileName()), chain)
+        seqObj = Sequence(sequence=seqStr, name=seqName, id=seqName, isAminoacids=True)
+        outSeqROIs = SetOfSequenceROIs(filename=self._getPath('sequenceROIs.sqlite'))
+        for group in groupConsecutiveIdxs(positions):
+            vals = [relDic['{}:{}'.format(chain, residues[i - 1].get_id()[1])] for i in group]
+            roiId = 'exposed_{}-{}'.format(group[0], group[-1])
+            roiSeq = Sequence(sequence=seqStr[group[0] - 1:group[-1]], name=roiId, id=roiId, isAminoacids=True)
+            roi = SequenceROI(sequence=seqObj, seqROI=roiSeq, roiIdx=group[0], roiIdx2=group[-1])
+            roi.setType('Exposed')
+            roi._meanRelSASA = Float(sum(vals) / len(vals))
+            outSeqROIs.append(roi)
+
+        self._defineOutputs(**{self._SEQROINAME: outSeqROIs})
+        self._defineSourceRelation(self.inputAtomStruct, outSeqROIs)
 
     def defineOutputStep(self):
         inpStruct = self.inputAtomStruct.get()
@@ -296,6 +334,13 @@ class ProtCalculateSASA(EMProtocol):
             for line in fIn:
                 relDic[line.split()[0]] = float(line.split()[1])
         return relDic
+
+    def getSeqROIChain(self, inFile):
+        chain = self.getROIChain()
+        if chain:
+            return chain
+        chains = [ch.get_id() for ch in PDBParser(QUIET=True).get_structure('inpdb', inFile)[0]]
+        return chains[0] if len(chains) == 1 else ''
 
     def getROIChain(self):
         value = self.roiChain.get()

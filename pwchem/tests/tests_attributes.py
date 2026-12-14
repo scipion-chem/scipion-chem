@@ -124,6 +124,12 @@ class TestCalculateSASA(BaseTest):
     assertHandle(self.assertIsNotNone, outROIs, cwd=protSASA.getWorkingDir())
     self.assertEqual(len(outROIs), 1)
     self.assertTrue(all(r.startswith('A_') for r in outROIs.getFirstItem().getDecodedCResidues()))
+    outSeqROIs = getattr(protSASA, 'outputSeqROIs', None)
+    assertHandle(self.assertIsNotNone, outSeqROIs, cwd=protSASA.getWorkingDir())
+    nRes = sum(roi.getROILength() for roi in outSeqROIs)
+    self.assertEqual(nRes, outROIs.getFirstItem().getNumberOfContactResidues())
+    for roi in outSeqROIs:
+      self.assertEqual(roi.getSequence()[roi.getROIIdx() - 1:roi.getROIIdx2()], roi.getROISequence())
 
 class TestMapAttributes(TestCalculateSASA):
   @classmethod
