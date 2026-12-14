@@ -23,6 +23,8 @@
 # **************************************************************************
 
 import os
+import re
+import shlex
 import json
 from subprocess import Popen
 from tkinter.messagebox import askokcancel
@@ -53,7 +55,7 @@ class SequenceAliView(pwviewer.CommandView):
 
     def __init__(self, seqFiles, cwd, **kwargs):
       pwviewer.CommandView.__init__(self, f'{pwchem_plugin.getProgramHome(ALIVIEW_DIC)}/aliview/aliview '
-                                          f'{" ".join(seqFiles)}',
+                                          f'{" ".join(shlex.quote(f) for f in seqFiles)}',
                                     cwd=cwd, **kwargs)
 
     def show(self):
@@ -98,7 +100,8 @@ class SequenceAliViewer(pwviewer.Viewer):
             seqFiles += [self.showDefView(obj, outDir)]
 
         elif isinstance(obj, SetOfSequenceROIs) or isinstance(obj, MultiEpitope):
-            outPath = os.path.join(outDir, f'viewSequences_{obj.getSequenceObj().getId()}.fasta')
+            seqId = re.sub(r'[^\w.-]+', '_', str(obj.getSequenceObj().getId()))
+            outPath = os.path.join(outDir, f'viewSequences_{seqId}.fasta')
             obj.exportToFile(outPath)
 
             seqFiles += [outPath]
