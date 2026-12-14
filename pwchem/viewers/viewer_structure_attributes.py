@@ -27,10 +27,14 @@
 import os
 import numpy as np
 import matplotlib.pyplot as plt
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
 
 from pyworkflow.protocol import params
+from pyworkflow.viewer import View
 from pwem.viewers import ChimeraAttributeViewer
 from pwchem.protocols import ProtCalculateSASA, ProtSeqCalculateConservation
+from pwchem.utils import MAX_ASA_TIEN2013
 from pwchem.viewers.viewers_sequences import SequenceAliView
 
 def plotSequenceAttribute(attrValues, attrName='Attribute', thres=None):
@@ -52,6 +56,99 @@ def plotSequenceAttribute(attrValues, attrName='Attribute', thres=None):
     plt.title('{} values along sequence'.format(attrName))
 
     plt.show()
+
+class SASATableView(View):
+    """Window with a table of the relative SASA per residue, filterable by chain and by a relative SASA cutoff
+    typed by the user (residues with relative SASA above the cutoff are shown)"""
+    HEADERS = ['Chain', 'Residue', 'Name', 'SASA (A^2)', 'Relative SASA']
+
+    def __init__(self, rows, title='Relative SASA', defaultCutoff=0.4):
+        self.rows = rows
+        win = tk.Toplevel()
+        win.wm_title(title)
+        self.win = win
+
+        top = ttk.Frame(win, padding=6)
+        top.grid(row=0, column=0, sticky='ew')
+        chains = ['All'] + sorted({r[0] for r in rows})
+        ttk.Label(top, text='Chain:').grid(row=0, column=0, padx=(0, 4))
+        self.chainVar = tk.StringVar(value='All')
+        chainBox = ttk.Combobox(top, textvariable=self.chainVar, values=chains, width=6, state='readonly')
+        chainBox.grid(row=0, column=1, padx=(0, 12))
+        chainBox.bind('<<ComboboxSelected>>', lambda e: self.applyFilter())
+
+        ttk.Label(top, text='Relative SASA cutoff (>):').grid(row=0, column=2, padx=(0, 4))
+        self.cutoffVar = tk.StringVar(value=str(defaultCutoff))
+        entry = ttk.Entry(top, textvariable=self.cutoffVar, width=8)
+        entry.grid(row=0, column=3, padx=(0, 6))
+        entry.bind('<Return>', lambda e: self.applyFilter())
+        ttk.Button(top, text='Filter', command=self.applyFilter).grid(row=0, column=4, padx=2)
+        ttk.Button(top, text='Show all', command=self.showAll).grid(row=0, column=5, padx=2)
+        ttk.Button(top, text='Save data', command=self.saveData).grid(row=0, column=6, padx=(12, 0))
+
+        self.countVar = tk.StringVar()
+        ttk.Label(win, textvariable=self.countVar, padding=(6, 0)).grid(row=1, column=0, sticky='w')
+
+        self.tree = ttk.Treeview(win, columns=self.HEADERS, show='headings', height=20)
+        for col in self.HEADERS:
+            self.tree.heading(col, text=col, command=lambda c=col: self.sortBy(c))
+            self.tree.column(col, width=110, anchor='center')
+        ysb = ttk.Scrollbar(win, orient=tk.VERTICAL, command=self.tree.yview)
+        self.tree.configure(yscroll=ysb.set)
+        self.tree.grid(row=2, column=0, sticky='nsew')
+        ysb.grid(row=2, column=1, sticky='ns')
+        win.rowconfigure(2, weight=1)
+        win.columnconfigure(0, weight=1)
+
+        self.sortReverse = {}
+        self.shown = []
+        self.applyFilter()
+
+    def getCutoff(self):
+        text = self.cutoffVar.get().strip().replace(',', '.')
+        if not text:
+            return None
+        try:
+            return float(text)
+        except ValueError:
+            messagebox.showerror('Invalid cutoff', 'The cutoff must be a number (e.g. 0.4)', parent=self.win)
+            return False
+
+    def applyFilter(self):
+        cutoff = self.getCutoff()
+        if cutoff is False:
+            return
+        chain = self.chainVar.get()
+        self.shown = [r for r in self.rows if (chain == 'All' or r[0] == chain) and
+                      (cutoff is None or r[4] > cutoff)]
+        self.refresh()
+
+    def showAll(self):
+        self.cutoffVar.set('')
+        self.applyFilter()
+
+    def refresh(self):
+        self.tree.delete(*self.tree.get_children())
+        for i, (ch, num, name, sasa, rel) in enumerate(self.shown):
+            self.tree.insert('', 'end', values=(ch, num, name, '{:.2f}'.format(sasa), '{:.3f}'.format(rel)),
+                             tags=('odd' if i % 2 else 'even',))
+        self.tree.tag_configure('even', background='white')
+        self.tree.tag_configure('odd', background='light grey')
+        self.countVar.set('{} of {} residues shown'.format(len(self.shown), len(self.rows)))
+
+    def sortBy(self, col):
+        idx = self.HEADERS.index(col)
+        self.sortReverse[col] = not self.sortReverse.get(col, True)
+        self.shown.sort(key=lambda r: r[idx], reverse=self.sortReverse[col])
+        self.refresh()
+
+    def saveData(self):
+        fn = filedialog.asksaveasfilename(parent=self.win, defaultextension='.csv', title='Save table')
+        if fn:
+            with open(fn, 'w') as f:
+                f.write(','.join(self.HEADERS) + '\n')
+                for ch, num, name, sasa, rel in self.shown:
+                    f.write('{},{},{},{:.4f},{:.4f}\n'.format(ch, num, name, sasa, rel))
 
 class ConservationViewer(ChimeraAttributeViewer):
     """ Viewer for attribute conservation of an AtomStruct.
@@ -118,6 +215,10 @@ class SASAStructureViewer(ChimeraAttributeViewer):
 
         if hasattr(self.protocol, 'outputAtomStruct'):
             super()._defineParams(form)
+            group = form.addGroup('Relative SASA table')
+            group.addParam('viewSASATable', params.LabelParam, label='Display relative SASA table: ',
+                           help='Table with the relative SASA of each residue (residue SASA / maximum residue SASA, '
+                                'Tien et al. 2013), that can be filtered by chain and by a relative SASA cutoff.')
             self._defineColorScale(form)
 
     def _getVisualizeDict(self):
@@ -126,7 +227,14 @@ class SASAStructureViewer(ChimeraAttributeViewer):
             visDic = {'viewSequence': self._showSequenceAttrs, 'viewSASA': self._showSASA}
         if hasattr(self.protocol, 'outputAtomStruct'):
             visDic.update(super()._getVisualizeDict())
+            visDic['viewSASATable'] = self._showSASATable
         return visDic
+
+    def _showSASATable(self, paramName=None):
+        prot = self.protocol
+        cutoff = prot.sasaCutoff.get() if prot.applyCutoff.get() else 0.4
+        return [SASATableView(prot.getRelSASARows(), title='Relative SASA - {}'.format(prot.getObjLabel()),
+                              defaultCutoff=cutoff)]
 
     def _defineColorScale(self, form):
         from pwem.wizards.wizard import ColorScaleWizardBase

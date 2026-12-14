@@ -113,6 +113,24 @@ class TestCalculateSASA(BaseTest):
     assertHandle(self.assertIsNotNone, getattr(protSASA, 'outputAtomStruct', None), cwd=protSASA.getWorkingDir())
     assertHandle(self.assertIsNotNone, getattr(protSASA, 'outputSequence', None), cwd=protSASA.getWorkingDir())
 
+  def testExposedROI(self):
+    protSASA = self.newProtocol(ProtCalculateSASA, extractSequence=False, applyCutoff=True, sasaCutoff=0.4,
+                                roiChain='{"model": 0, "chain": "A", "residues": 98}')
+    protSASA.inputAtomStruct.set(self.protImportPDB)
+    protSASA.inputAtomStruct.setExtended('outputPdb')
+    self.proj.launchProtocol(protSASA, wait=True)
+    self._waitOutput(protSASA, 'outputStructROIs', sleepTime=10)
+    outROIs = getattr(protSASA, 'outputStructROIs', None)
+    assertHandle(self.assertIsNotNone, outROIs, cwd=protSASA.getWorkingDir())
+    self.assertEqual(len(outROIs), 1)
+    self.assertTrue(all(r.startswith('A_') for r in outROIs.getFirstItem().getDecodedCResidues()))
+    outSeqROIs = getattr(protSASA, 'outputSeqROIs', None)
+    assertHandle(self.assertIsNotNone, outSeqROIs, cwd=protSASA.getWorkingDir())
+    nRes = sum(roi.getROILength() for roi in outSeqROIs)
+    self.assertEqual(nRes, outROIs.getFirstItem().getNumberOfContactResidues())
+    for roi in outSeqROIs:
+      self.assertEqual(roi.getSequence()[roi.getROIIdx() - 1:roi.getROIIdx2()], roi.getROISequence())
+
 class TestMapAttributes(TestCalculateSASA):
   @classmethod
   def _runImportSequence(cls):

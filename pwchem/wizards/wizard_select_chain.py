@@ -430,9 +430,9 @@ SelectChainWizardQT().addTarget(protocol=ProtCalculateSASA,
                               outputs=['chain_name'])
 
 SelectChainWizardQT().addTarget(protocol=ProtCalculateSASA,
-                              targets=['chain_name'],
+                              targets=['roiChain'],
                               inputs=['inputAtomStruct'],
-                              outputs=['chain_name'])
+                              outputs=['roiChain'])
 
 SelectChainWizardQT().addTarget(protocol=ProtMapAttributeToSeqROIs,
                               targets=['chain_name'],
