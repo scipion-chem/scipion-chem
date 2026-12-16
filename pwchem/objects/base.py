@@ -63,6 +63,22 @@ class DatabaseID(data.EMObject):
     if copyId:
       self.copyObjId(other)
 
+def getSetFilePath(setObj):
+  '''Return the absolute path that identifies a Set (and whose directory is used to store its side files).
+  In Scipion3 this is the sqlite file of the Set (_mapperPath[0]). In ScipionWeb the Sets live in PostgreSQL and
+  _mapperPath is empty, so a stable virtual path is built in the project Tmp folder from the Set identity.
+  The file itself does not need to exist, but its directory is created.'''
+  if len(setObj._mapperPath) > 0:
+    return os.path.abspath(setObj._mapperPath[0])
+
+  getInfo = getattr(setObj, 'getPostgresqlRuntimeInfo', None)
+  info = getInfo() if getInfo is not None else {}
+  setId = info.get('setId') or setObj.getObjId() or 0
+  setDir = os.path.abspath(os.path.join('Tmp', 'pwchem_sets'))
+  os.makedirs(setDir, exist_ok=True)
+  return os.path.join(setDir, f'{setObj.getClassName()}-{setId}.sqlite')
+
+
 class SetClass:
   def initSet(self, **kwargs):
       self._interactMols = pwobj.Pointer()
@@ -227,7 +243,7 @@ class SetOfSequencesChem(data.SetOfSequences, SetClass):
     self.copyAttributes(other, *extraAttrs)
 
   def getSetPath(self):
-    return os.path.abspath(self._mapperPath[0])
+    return getSetFilePath(self)
 
   def getSetDir(self):
     return os.path.dirname(self.getSetPath())
@@ -672,7 +688,7 @@ class SetOfSmallMolecules(data.EMSet):
       self.updateMolClass()
 
   def getSetPath(self):
-    return os.path.abspath(self._mapperPath[0])
+    return getSetFilePath(self)
 
   def getSetDir(self):
     return '/'.join(self.getSetPath().split('/')[:-1])
@@ -993,7 +1009,7 @@ class SetOfSequenceROIs(data.EMSet):
     return s
 
   def getSetPath(self):
-    return os.path.abspath(self._mapperPath[0])
+    return getSetFilePath(self)
 
   def getSetDir(self):
     return '/'.join(self.getSetPath().split('/')[:-1])
@@ -1570,7 +1586,7 @@ class SetOfStructROIs(data.EMSet, SetClass):
       return {roi.getFileName(): {} for roi in self}
 
   def getSetPath(self):
-    return os.path.abspath(self._mapperPath[0])
+    return getSetFilePath(self)
 
   def getSetDir(self):
     return '/'.join(self.getSetPath().split('/')[:-1])
@@ -2061,7 +2077,7 @@ class PharmacophoreChem(data.EMSet):
     self._proteinFile = other._proteinFile
 
   def getSetPath(self):
-    return os.path.abspath(self._mapperPath[0])
+    return getSetFilePath(self)
 
   def getSetDir(self, path=''):
     return os.path.join('/'.join(self.getSetPath().split('/')[:-1]), path)
