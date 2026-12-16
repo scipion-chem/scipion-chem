@@ -177,7 +177,8 @@ class ProtExtractLigands(EMProtocol):
 
     def createOutputStep(self):
         inputStructureFile = os.path.abspath(self.inputStructure.get().getFileName())
-        inputBaseName, inputExt = inputStructureFile.split('.')
+        inputBaseName, inputExt = os.path.splitext(inputStructureFile)
+        inputExt = inputExt[1:]
         if not inputExt in ['pdb', 'ent', 'cif']:
             print('Unknown format for file ', inputStructureFile)
             exit()
