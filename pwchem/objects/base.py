@@ -792,8 +792,9 @@ class SmallMoleculesLibrary(data.EMObject):
     self.origin = pwobj.String(kwargs.get('origin', None))
     self.length = pwobj.Integer(kwargs.get('length', None))
     self.headers = pwobj.List(objName='_headers')
-    inHeaders = kwargs.get('headers', ['SMI', 'Name'])
-    self.setHeaders(inHeaders)
+    inHeaders = kwargs.get('headers', None)
+    if inHeaders:
+      self.setHeaders(inHeaders)
 
   def __str__(self):
     length = self.getLength()
