@@ -25,6 +25,7 @@
 # **************************************************************************
 
 from matplotlib import pyplot as plt
+from matplotlib import image as mpimg
 import numpy as np
 
 from pyworkflow.protocol import params
@@ -795,9 +796,9 @@ class SmallMoleculesLibraryViewer(pwviewer.ProtocolViewer):
 
         plt.savefig(pngFile)
       else:
-        from PIL import Image
-        image = Image.open(pngFile)
-        image.show()
+        plt.figure()
+        plt.imshow(mpimg.imread(pngFile))
+        plt.axis('off')
 
       plt.show()
 
@@ -823,9 +824,9 @@ class SmallMoleculesLibraryViewer(pwviewer.ProtocolViewer):
 
         plt.savefig(pngFile)
       else:
-        from PIL import Image
-        image = Image.open(pngFile)
-        image.show()
+        plt.figure()
+        plt.imshow(mpimg.imread(pngFile))
+        plt.axis('off')
 
       plt.show()
 
